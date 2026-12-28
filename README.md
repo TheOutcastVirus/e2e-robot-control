@@ -39,7 +39,7 @@ submodule, so there is no second copy to keep up to date.
 ```python
 from e2e_control.duel import DuelEnv
 
-env = DuelEnv(opponent="bot")  # or "still" or "mover"
+env = DuelEnv(opponent="bot")  # or "still" or "mover", or a function to play it
 obs, info = env.reset(seed=0)
 obs, reward, over, truncated, info = env.step(env.action_space.sample())
 ```
@@ -55,7 +55,9 @@ simulated second.
 - **Actions**, each from -1 to 1: drive forward and left, spin the chassis, turn the
   turret in yaw and pitch, and fire (`ACTIONS`, `SCALE`).
 - **Opponents:** `still` does nothing; `mover` drives, strafes and spins at random with
-  its turret on the player but never fires; `bot` is the arcade's, which does.
+  its turret on the player but never fires; `bot` is the arcade's, which does. A
+  `rival` is another player with the same view and controls: a function from its own
+  observation to an action.
 - **Reward:** the share of the opponent's HP taken, less the share lost, and 1 for
   winning or -1 for losing.
 
@@ -78,6 +80,8 @@ parts of the simulator has to be copied into `duel_gpu.py` or `camera_gpu.py`;
 
 - `opponent` can also be a mix, as the odds of each: `{"still": 1, "bot": 2}`.
   `set_opponent` changes it for matches that start from then on.
+- With `rival=True`, `step(actions, rival_actions)` also plays the opponents drawn as
+  `rival`, from what `obs["rival"]` shows them.
 - A match that ends starts again by itself: its `reward`, `over` and `info` belong to the
   old match, its `obs` to the new one.
 - Very rarely (about once in 3 million steps) the physics of a match breaks down. It
@@ -115,9 +119,24 @@ environment's reward, it is paid a little for a good shot while it cannot hit ye
 later charged for wasted balls, for crowding the opponent (it would ram it otherwise) and
 for jerky commands. `Settings` has the numbers.
 
+### Against itself
+
+The bot is easy to beat, so a trained teacher goes on by fighting copies of itself:
+
+```bash
+uv run python -m e2e_control.teacher train NAME --start runs/FIRST/latest.pt --rivals
+```
+
+About two thirds of the matches are then against copies: itself as it is now, the
+version it started from (a fixed measure of progress), and up to 24 past versions, of
+which it meets the hardest most often. The rest are against the other opponents, so that
+it does not forget them.
+
+### Its results
+
 `runs/NAME/` gets `log.jsonl` every 20 seconds and the checkpoint `latest.pt` every 5
 minutes. `--start runs/NAME/latest.pt` goes on from one. To score a checkpoint against
-each opponent, or film it (needs ffmpeg):
+each opponent, or film it (needs ffmpeg), with `--against CHECKPOINT` to fight another:
 
 ```bash
 uv run python -m e2e_control.teacher evaluate runs/NAME/latest.pt
