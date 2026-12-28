@@ -90,18 +90,18 @@ const short = v => v >= 1e9 ? (v / 1e9).toFixed(2) + "B" : v >= 1e6 ? (v / 1e6).
   : v >= 1e4 ? Math.round(v / 1e3) + "K" : whole(v);
 const clock = m => m >= 60 ? `${Math.floor(m / 60)} h ${Math.floor(m % 60)} min` : `${Math.floor(m)} min`;
 
-const OPPONENTS = [["still", "Stationary", "--s1"], ["mover", "Moving", "--s2"], ["bot", "Bot, shoots back", "--s3"]];
+const OPPONENTS = [["still", "Stationary", "--s1"], ["mover", "Moving", "--s2"], ["bot", "Bot", "--s3"]];
 const each = key => OPPONENTS.map(([name, label, color]) => ({label, color, get: r => r[name]?.[key]}));
-const one = (label, get) => [{label, color: "--s1", get}];
+const one = (label, get, color = "--s1") => [{label, color, get}];
 const CHARTS = [
   {title: "Matches won", note: "Share of matches, by opponent", series: each("won"), top: 1, show: percent},
   {title: "Damage dealt", note: "HP taken off the opponent per match, out of 400", series: each("dealt"), top: 400, show: whole},
   {title: "Hit rate", note: "Share of its balls that hit", series: each("hit_rate"), top: 1, show: percent},
-  {title: "Damage taken", note: "HP lost per match, out of 400. Only the bot shoots", series: one("Bot", r => r.bot?.taken), show: whole},
+  {title: "Damage taken", note: "HP lost per match, out of 400. Only the bot shoots", series: one("Bot", r => r.bot?.taken, "--s3"), show: whole},
   {title: "Match length", note: "Seconds. Shorter means faster wins; 60 is the limit", series: each("seconds"), top: 60, show: v => v.toFixed(0) + " s"},
-  {title: "Aim error", note: "Degrees off the armour plate, when nothing blocks the shot", series: one("Aim error", r => r.aim_error * 180 / Math.PI), show: v => v.toFixed(1) + "\u00b0"},
+  {title: "Aim error", note: "Degrees off the armour plate, when nothing blocks the shot", series: one("Aim error", r => r.aim_error * 180 / Math.PI), show: v => +v.toFixed(1) + "\u00b0"},
   {title: "Clear shot", note: "Share of the time nothing blocks the shot", series: one("Clear shot", r => r.clear), top: 1, show: percent},
-  {title: "Crowding", note: "How much it drives up against the opponent; 100% is always within 1 m", series: one("Crowding", r => r.crowding), show: percent},
+  {title: "Crowding", note: "0% keeps 1.5 m from the opponent, 100% is within 1 m", series: one("Crowding", r => r.crowding), show: percent},
   {title: "Difficulty", note: "0% is mostly stationary opponents, 100% is mostly the bot", series: one("Difficulty", r => r.skill), top: 1, show: percent},
   {title: "Exploration", note: "How much random variation it still adds to its commands", series: one("Exploration", r => r.std.reduce((a, b) => a + b) / r.std.length), show: v => v.toFixed(2)},
   {title: "Training speed", note: "Simulated steps per second, learning included", series: one("Steps per second", r => r.steps_per_second), show: short},
@@ -246,7 +246,7 @@ function render() {
   cards.forEach(plot);
   const columns = [["Minutes", r => r.minutes.toFixed(1)], ["Steps", r => short(r.steps)],
     ...CHARTS.slice(0, 7).flatMap(c => c.series.map(s => [
-      c.series.length > 1 ? `${c.title}: ${s.label.split(",")[0].toLowerCase()}` : c.title,
+      c.series.length > 1 ? `${c.title}: ${s.label.toLowerCase()}` : c.title,
       r => Number.isFinite(s.get(r)) ? c.show(s.get(r)) : ""]))];
   $("table").replaceChildren(
     make("tr", {}, ...columns.map(([name]) => make("th", {textContent: name}))),
