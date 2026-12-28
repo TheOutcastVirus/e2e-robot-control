@@ -1,0 +1,4 @@
+[submodule "external/tr-autonomy"]
+	path = external/tr-autonomy
+	url = git@github.com:Triton-Robotics/tr-autonomy-comp-2026.git
+	branch = main

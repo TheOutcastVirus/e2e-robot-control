@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "e2e-robot-control"
+version = "0.1.0"
+description = "End-to-end control model for the IN26, trained in the team's MuJoCo simulator"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+# MuJoCo is newer than the simulator's own requirements.txt asks for (3.3.7):
+# MuJoCo Warp, which runs it on the GPU, needs the matching version.
+dependencies = [
+    "mujoco==4.2.0",
+    "mujoco-warp[optix]==4.2.0",
+    "torch",
+    "numpy>=1.26,<2",
+    "h5py>=3.10,<4",
+    "opencv-python-headless",
+    "PyOpenGL",
+    "gymnasium>=1.4.0",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.hatch.build]
+# The simulator is packaged for ROS, not pip. The editable install puts it on
+# the path straight from the submodule.
+dev-mode-dirs = ["src", "external/tr-autonomy/src/tr-simulation-mujoco"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/e2e_control"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# In a shell that has sourced ROS, pytest would load ROS's plugins and crash.
+addopts = "--disable-plugin-autoload"
