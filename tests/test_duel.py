@@ -138,6 +138,45 @@ def test_the_bot_fights_back_and_its_hits_cost():
     assert total == pytest.approx(-taken / 400)
 
 
+def test_the_mover_drives_about_facing_the_player_and_never_fires():
+    env = DuelEnv("mover", image_size=None, privileged=True, seconds=30)
+    speeds, spins, off = [], [], []
+    for seed in range(3):
+        env.reset(seed=seed)
+        for _ in range(8 * 30):
+            obs, *_ = env.step(action())
+            speeds.append(math.hypot(truth(obs, "enemy_forward_speed"), truth(obs, "enemy_left_speed")))
+            spins.append(abs(truth(obs, "enemy_spin")))
+        off.append(truth(obs, "enemy_aim_error"))
+        x, y = env.sim.data.xpos[env.sim.robots[1].body][:2]
+        assert abs(x) < 4 and abs(y) < 6
+    assert env.match.ammo[1] == 180
+    assert .4 < np.percentile(speeds, 90) < 1.2 and np.percentile(spins, 90) > .3 and np.median(spins) < .6
+    assert max(off) < .2
+
+
+def test_the_truth_about_the_plate_says_where_to_aim_and_whether_a_wall_is_in_the_way(still):
+    clear, over = [], 0
+    for seed in range(30):
+        obs, _ = still.reset(seed=seed)
+        # Turn and rise by what it says, again as the muzzle moves with the
+        # turret, and the barrel is on the plate.
+        for _ in range(3):
+            still._aim += truth(obs, "plate_yaw"), truth(obs, "plate_pitch")
+            for _ in range(30):
+                obs, *_ = still.step(action())
+        assert truth(obs, "aim_error") < .02
+        # A wall between them stops the ball, unless it is low enough to arc over.
+        clear.append(truth(obs, "clear_shot"))
+        dealt = 0
+        for step in range(30):
+            _, _, _, _, info = still.step(action(fire=step < 1))
+            dealt += info["damage_dealt"]
+        assert dealt > 0 or not clear[-1], seed
+        over += dealt > 0 and not clear[-1]
+    assert 5 < sum(clear) < 25 and over <= 1
+
+
 def test_the_camera_follows_the_turret():
     env = DuelEnv("still", image_size=(240, 150), random_spawns=False)
     try:

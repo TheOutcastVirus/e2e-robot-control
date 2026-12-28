@@ -14,6 +14,7 @@ import math
 import gymnasium as gym
 import mujoco
 import numpy as np
+from tr_simulation_mujoco.balls import ball_solids
 from tr_simulation_mujoco.camera import Renderers
 from tr_simulation_mujoco.game import Match
 from tr_simulation_mujoco.physics import COMMAND_LIMITS, Simulation, turret_axes
@@ -43,21 +44,51 @@ PRIVILEGED = (
     "enemy_forward", "enemy_left", "enemy_up", "enemy_forward_speed", "enemy_left_speed",
     "enemy_facing_sin", "enemy_facing_cos", "enemy_spin", "enemy_aim_error", "aim_error", "enemy_hp",
     "heat", "enemy_heat", "ammo", "enemy_ammo",
+    # The angles from the barrel to the line that hits the plate facing it, drop
+    # included; whether nothing stands on the straight line between them (a ball
+    # may still arc over something low); and the chassis under the opponent's
+    # turret, which carries its plates.
+    "plate_yaw", "plate_pitch", "clear_shot", "enemy_chassis_sin", "enemy_chassis_cos",
 )
 
 WIN_BONUS = 1.0
 FIELD = 3.6, 5.6  # half extents within which robots spawn, m
 SPAWN_GAP = 1.5  # least distance between them, m
 
+# "still" does nothing. "mover" drives, strafes and spins at random with its
+# turret on the player, and never fires. "bot" is the arcade's, which does.
+OPPONENTS = ("still", "mover", "bot")
+# The mover heads for a random place at a share of full speed, spinning or
+# not, and picks again after a while.
+MOVER_SPEED, MOVER_SECONDS, MOVER_SPINS = (.3, 1.), (.4, 2.), .6
+CLEAR = .04  # a ray that gets this close to a plate has reached it, m
+
 
 class Duel(Match):
-    """The match, with a choice of opponent: "bot", the arcade's, or "still"."""
+    """The match, with a choice of opponent from OPPONENTS."""
 
     opponent = "bot"
+    motion = 0., 0., 0., 0.  # the mover's velocity in the world, its spin, and until when
 
     def _bot(self, i, positions, command):
         if self.opponent == "bot":
             super()._bot(i, positions, command)
+        elif self.opponent == "mover":
+            self._mover(i, positions, command)
+
+    def _mover(self, i, positions, command):
+        rng = self.rng
+        if self.time >= self.motion[3]:
+            way = rng.uniform((-FIELD[0], -FIELD[1]), FIELD) - positions[i][:2]
+            way *= rng.uniform(*MOVER_SPEED) * COMMAND_LIMITS[0] / max(np.linalg.norm(way), 1e-6)
+            spin = rng.uniform(-1, 1) * COMMAND_LIMITS[2] if rng.random() < MOVER_SPINS else 0.
+            self.motion = *way, spin, self.time + rng.uniform(*MOVER_SECONDS)
+        vx, vy, spin, _ = self.motion
+        c, s = turret_axes(self.sim.data, self.sim.robots[i])
+        command[:3] = c * vx + s * vy, c * vy - s * vx, spin
+        aim = self.panel_centre(0)
+        aim[2] += self.drop(i, aim)
+        self._aim(i, aim, command)
 
     def plate(self, i, j):
         """The centre of robot j's armour plate that most faces robot i."""
@@ -67,14 +98,27 @@ class Duel(Match):
         facing = np.einsum("ij,ij->i", normals, toward / np.linalg.norm(toward, axis=1)[:, None])
         return centres[np.argmax(facing)].copy()
 
-    def aim_error(self, i, j):
-        """The angle between robot i's barrel and the line that lands a ball
-        on the centre of the plate of robot j's that faces it, drop included."""
+    def line(self, i, j):
+        """From robot i's muzzle to where it has to point to land a ball on the
+        centre of the plate of robot j's that faces it, drop included."""
         point = self.plate(i, j)
         point[2] += self.drop(i, point)
-        position, axis = self.muzzle(i)
-        to_go = point - position
-        return math.acos(np.clip(axis @ to_go / np.linalg.norm(to_go), -1., 1.))
+        return point - self.muzzle(i)[0]
+
+    def aim_error(self, i, j):
+        """The angle between robot i's barrel and that line."""
+        to_go = self.line(i, j)
+        return math.acos(np.clip(self.muzzle(i)[1] @ to_go / np.linalg.norm(to_go), -1., 1.))
+
+    def clear_shot(self, i, j):
+        """Whether nothing a ball would strike stands on the straight line from
+        robot i's muzzle to the plate of robot j's that faces it."""
+        model, position, hit = self.sim.model, self.muzzle(i)[0], np.array([-1], np.int32)
+        to_go = self.plate(i, j) - position
+        reach = np.linalg.norm(to_go)
+        distance = mujoco.mj_ray(model, self.sim.data, position, to_go / reach, ball_solids(model)[1], 1, -1, hit)
+        return hit[0] < 0 or distance > reach - CLEAR or (
+            model.body_rootid[model.geom_bodyid[hit[0]]] == model.body_rootid[self.sim.robots[j].body])
 
 
 class DuelEnv(gym.Env):
@@ -85,8 +129,8 @@ class DuelEnv(gym.Env):
         """image_size: (width, height), or None to play without the camera,
         about 1.5 times as fast. privileged: also observe PRIVILEGED; never feed
         it to a model meant for the robot. config: simulator Config fields."""
-        if opponent not in ("bot", "still"):
-            raise ValueError("opponent must be bot or still")
+        if opponent not in OPPONENTS:
+            raise ValueError(f"opponent must be one of {', '.join(OPPONENTS)}")
         width, height = image_size or (480, 300)
         self.cfg = match_config(width, height, **{
             "player_controller": "ros", "game_roster": "in26/in26", "game_ball_physics": False,
@@ -116,6 +160,7 @@ class DuelEnv(gym.Env):
         match.reset()
         match.rng = self.np_random  # Match reseeds its own the same way every round
         match.spread = self.np_random.uniform(-.23, .23, len(match.teams))
+        match.motion = Duel.motion
         if self.random_spawns:
             self._spawn()
         self._last = np.zeros(len(ACTIONS))
@@ -204,13 +249,19 @@ class DuelEnv(gym.Env):
         turn = np.array([[c, s], [-s, c]])
         offset = data.xpos[enemy.body] - data.xpos[me.body]
         moving = turn @ (data.qvel[enemy.dofs[:2]] - data.qvel[me.dofs[:2]])
+        heading, elevation = self._pointing(0)
         facing = self._pointing(1)[0] - math.atan2(s, c)
+        line = match.line(0, 1)
+        chassis = data.qpos[enemy.qpos[2]] - math.atan2(s, c)
         return np.array([
             *(turn @ offset[:2] / 5), offset[2], *moving, math.sin(facing), math.cos(facing),
             data.qvel[enemy.dofs[2]] / COMMAND_LIMITS[2], match.aim_error(1, 0), match.aim_error(0, 1),
             match.hp[1] / self.cfg.robot_hp,
             *(heat / launcher.heat_limit for heat, launcher in zip(match.heat, match.launchers)),
             *(ammo / launcher.ammo for ammo, launcher in zip(match.ammo, match.launchers)),
+            math.remainder(math.atan2(line[1], line[0]) - heading, 2 * math.pi),
+            math.atan2(line[2], math.hypot(line[0], line[1])) - elevation,
+            match.clear_shot(0, 1), math.sin(chassis), math.cos(chassis),
         ], dtype=np.float32)
 
     def _info(self, dealt=0, taken=0):
