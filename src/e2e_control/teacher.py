@@ -1,0 +1,363 @@
+"""The teacher: a 1v1 player that is told where the opponent is.
+
+It learns by playing (PPO), from the robot's own state and the PRIVILEGED
+truth, with no camera. It cannot run on the robot; the camera model learns by
+copying it.
+
+    python -m e2e_control.teacher train NAME [--hours 2] [--start CHECKPOINT]
+    python -m e2e_control.teacher evaluate CHECKPOINT
+"""
+
+import argparse
+import json
+import math
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import torch
+from torch import nn
+
+from .duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE
+
+INPUTS = len(STATE) + len(PRIVILEGED)
+RUNS = Path(__file__).parents[2] / "runs"
+_AIM, _CLEAR = (len(STATE) + PRIVILEGED.index(name) for name in ("aim_error", "clear_shot"))
+
+
+@dataclass
+class Settings:
+    worlds: int = 4096
+    rollout: int = 24  # steps between updates
+    epochs: int = 4
+    minibatches: int = 4
+    discount: float = .997  # a point 8 s away counts half
+    trace: float = .95  # GAE's lambda
+    clip: float = .2
+    entropy: float = .003
+    value: float = 1.  # weight of the critic's loss
+    learning_rate: float = 5e-4  # to begin with; it follows the KL divergence
+    divergence: float = .01  # KL each update aims for
+    # Opponents drawn at first, and once it takes most of the HP off one that stands still.
+    first: tuple = (.7, .2, .1)
+    last: tuple = (.1, .3, .6)
+    # Rewards on top of the environment's. `guide` pays a little for every step
+    # with a good shot, and fades out as it learns: hits alone are too rare to
+    # start from. `shot` is the price of a ball, in hits; it comes in as the
+    # guide goes, so that it cannot learn never to fire.
+    guide: float = 1.
+    shot: float = .1
+
+
+def network(inputs, outputs, gain, hidden=(512, 256, 128)):
+    layers = []
+    for width in hidden:
+        layers += [nn.Linear(inputs, width), nn.ELU()]
+        inputs = width
+    layers.append(nn.Linear(inputs, outputs))
+    for layer in layers[::2]:
+        nn.init.orthogonal_(layer.weight, gain if layer is layers[-1] else math.sqrt(2))
+        nn.init.zeros_(layer.bias)
+    return nn.Sequential(*layers)
+
+
+class Teacher(nn.Module):
+    """Gaussian driving and aiming, and a coin for the trigger. The critic also
+    knows which opponent it is."""
+
+    def __init__(self):
+        super().__init__()
+        self.actor = network(INPUTS, len(ACTIONS), .01)
+        self.critic = network(INPUTS + len(OPPONENTS), 1, 1.)
+        self.log_std = nn.Parameter(torch.full((len(ACTIONS) - 1,), -.5))
+        for name, value in (("mean", torch.zeros(INPUTS)), ("var", torch.ones(INPUTS)), ("count", torch.zeros(()))):
+            self.register_buffer(name, value)
+
+    def normal(self, x):
+        return ((x - self.mean) / (self.var + 1e-6).sqrt()).clamp(-10, 10)
+
+    def learn_scale(self, x):
+        """Count `x` into the running mean and variance of the inputs."""
+        x = x.reshape(-1, INPUTS)
+        total, off = self.count + len(x), x.mean(0) - self.mean
+        self.var.copy_((self.var * self.count + x.var(0, correction=0) * len(x)
+                        + off ** 2 * self.count * len(x) / total) / total)
+        self.mean += off * len(x) / total
+        self.count.copy_(total)
+
+    def heads(self, x):
+        """The mean of each motion, and the log-odds of firing."""
+        out = self.actor(self.normal(x))
+        return out[..., :-1], out[..., -1]
+
+    def values(self, x, opponent):
+        return self.critic(torch.cat([self.normal(x), nn.functional.one_hot(opponent, len(OPPONENTS))], -1))[..., 0]
+
+    def forward(self, x):
+        """What it does, without the exploring: actions as the environment takes them."""
+        mean, fire = self.heads(x)
+        return torch.cat([mean.clamp(-1, 1), torch.where(fire > 0, 1., -1.)[..., None]], -1)
+
+    def sample(self, x):
+        """An exploring action, how likely it was, and the heads it came from."""
+        mean, fire = self.heads(x)
+        motion = mean + self.log_std.exp() * torch.randn_like(mean)
+        action = torch.cat([motion, torch.where(torch.rand_like(fire) < fire.sigmoid(), 1., -1.)[..., None]], -1)
+        return action, self.log_prob(action, mean, fire), mean, fire
+
+    def log_prob(self, action, mean, fire):
+        z = (action[..., :-1] - mean) / self.log_std.exp()
+        return (-.5 * z ** 2 - self.log_std - .5 * math.log(2 * math.pi)).sum(-1) + nn.functional.logsigmoid(
+            fire * action[..., -1])
+
+    def entropy(self, fire):
+        p = fire.sigmoid()
+        return ((self.log_std + .5 * math.log(2 * math.pi * math.e)).sum()
+                + nn.functional.softplus(fire) - p * fire)
+
+
+def inputs(obs):
+    return torch.cat([obs["state"], obs["privileged"]], -1)
+
+
+def advantages(rewards, values, dones, discount, trace):
+    """GAE. `values` has one more step than the others."""
+    out, ahead = torch.zeros_like(rewards), 0
+    for t in reversed(range(len(rewards))):
+        on = 1. - dones[t].float()
+        error = rewards[t] + discount * values[t + 1] * on - values[t]
+        out[t] = ahead = error + discount * trace * on * ahead
+    return out
+
+
+def promise(x):
+    """How good a shot it has: facing the opponent, in the clear, on the plate."""
+    aim, clear = x[..., _AIM], x[..., _CLEAR]
+    return .0005 * (1 - aim / math.pi) + .0003 * clear + .0007 * clear * torch.exp(-aim / .05)
+
+
+class Trainer:
+    def __init__(self, env, teacher, settings):
+        self.env, self.teacher, self.settings = env, teacher, settings
+        self.optimizer = torch.optim.Adam(teacher.parameters(), settings.learning_rate, eps=1e-5)
+        self.steps, self.skill = 0, 0.  # skill: 0 to 1, for how far to the last mix of opponents
+        self.mix()
+        self.x = inputs(env.reset())
+        env.stagger()
+        self.shots = torch.zeros(env.worlds, device=self.x.device)
+        self.played = torch.zeros(len(OPPONENTS), len(TALLY), device=self.x.device)  # since the last report
+        self.sums = torch.zeros(env.worlds, 2, device=self.x.device)  # dealt and taken, this match
+
+    def mix(self):
+        first, last = self.settings.first, self.settings.last
+        self.env.set_opponent({name: a + self.skill * (b - a) for name, a, b in zip(OPPONENTS, first, last)})
+
+    @torch.no_grad()
+    def collect(self):
+        s, keep = self.settings, []
+        for _ in range(s.rollout):
+            x, opponent = self.x, self.env.opponent.clone()
+            action, log_prob, mean, fire = self.teacher.sample(x)
+            obs, reward, done, info = self.env.step(action.clamp(-1, 1))
+            self.x = inputs(obs)
+            fired = info["shots"] - self.shots
+            self.shots = info["shots"] * ~done
+            self._tally(done, info, opponent)
+            hit = self.env.cfg.game_damage / self.env.cfg.robot_hp
+            reward = reward - self.skill * s.shot * hit * fired
+            reward += (1 - self.skill) * s.guide * promise(self.x) * ~done
+            keep.append((x, opponent, action, log_prob, mean, fire, reward, done))
+        self.steps += s.rollout * self.env.worlds
+        return [torch.stack(each) for each in zip(*keep)]
+
+    def _tally(self, done, info, opponent):
+        self.sums += torch.stack([info["damage_dealt"], info["damage_taken"]], -1)
+        row = torch.stack([torch.ones_like(info["won"]), info["won"], (info["hp"] < info["enemy_hp"]).float(),
+                           *self.sums.unbind(-1), info["shots"], info["seconds"], info["broken"]], -1)
+        self.played.index_add_(0, opponent, row * done[:, None])
+        self.sums *= ~done[:, None]
+
+    def update(self, rollout):
+        s, teacher = self.settings, self.teacher
+        x, opponent, action, log_prob, mean, fire, reward, done = rollout
+        with torch.no_grad():
+            values = teacher.values(torch.cat([x, self.x[None]]), torch.cat([opponent, self.env.opponent[None]]))
+            gain = advantages(reward, values, done, s.discount, s.trace)
+            target, std = gain + values[:-1], teacher.log_std.exp().clone()
+            gain = (gain - gain.mean()) / (gain.std() + 1e-8)
+        flat = [each.flatten(0, 1) for each in (x, opponent, action, log_prob, mean, fire, gain, target, values[:-1])]
+        losses, count = torch.zeros(3, device=x.device), 0
+        for _ in range(s.epochs):
+            for batch in torch.randperm(len(flat[0]), device=x.device).chunk(s.minibatches):
+                x_, opponent_, action_, old, mean_, fire_, gain_, target_, value_ = (each[batch] for each in flat)
+                now, trigger = teacher.heads(x_)
+                with torch.no_grad():
+                    apart = divergence(mean_, std, fire_, now, teacher.log_std.exp(), trigger).mean().item()
+                    rate = self.optimizer.param_groups[0]
+                    if apart > 2 * s.divergence:
+                        rate["lr"] = max(rate["lr"] / 1.5, 1e-5)
+                    elif apart < s.divergence / 2:
+                        rate["lr"] = min(rate["lr"] * 1.5, 2e-3)
+                ratio = (teacher.log_prob(action_, now, trigger) - old).exp()
+                actor = -torch.min(gain_ * ratio, gain_ * ratio.clamp(1 - s.clip, 1 + s.clip)).mean()
+                value = teacher.values(x_, opponent_)
+                near = value_ + (value - value_).clamp(-s.clip, s.clip)
+                critic = torch.max((value - target_) ** 2, (near - target_) ** 2).mean()
+                entropy = teacher.entropy(trigger).mean()
+                # Past the ends of the range a command changes nothing, and its gradient dies.
+                beyond = (now.abs() - 1).clamp(min=0).square().mean()
+                loss = actor + s.value * critic - s.entropy * entropy + .1 * beyond
+                self.optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(teacher.parameters(), 1.)
+                self.optimizer.step()
+                losses += torch.stack([actor, critic, entropy]).detach()
+                count += 1
+        teacher.learn_scale(x)
+        explained = 1 - (target - values[:-1]).var() / (target.var() + 1e-8)
+        return dict(zip(("actor", "critic", "entropy"), (losses / count).tolist()), explained=explained.item(),
+                    aim_error=x[..., _AIM].mean().item(), clear=x[..., _CLEAR].mean().item(),
+                    rate=self.optimizer.param_groups[0]["lr"], std=teacher.log_std.exp().tolist())
+
+    def report(self):
+        """How the matches that ended since the last report went, by opponent."""
+        out = summary(self.played, self.env.cfg.game_damage)
+        still = out.get("still")
+        if still and still["matches"] >= 20:
+            self.skill = min(1., max(self.skill, still["dealt"] / self.env.cfg.robot_hp / .8))
+            self.mix()
+        self.played.zero_()
+        return out
+
+
+def divergence(mean, std, fire, mean2, std2, fire2):
+    """KL from the old policy to the new."""
+    p = fire.sigmoid()
+    trigger = p * (fire - fire2) + nn.functional.softplus(fire2) - nn.functional.softplus(fire)
+    return trigger + (torch.log(std2 / std) + (std ** 2 + (mean - mean2) ** 2) / (2 * std2 ** 2) - .5).sum(-1)
+
+
+TALLY = ("matches", "won", "lost", "dealt", "taken", "shots", "seconds", "broken")
+
+
+def summary(tally, damage):
+    """Per opponent, from sums over matches in TALLY's order."""
+    out = {}
+    for name, row in zip(OPPONENTS, tally.tolist()):
+        row = dict(zip(TALLY, row))
+        n = row["matches"]
+        if n:
+            out[name] = {"matches": int(n), **{key: round(row[key] / n, 4) for key in TALLY[1:]},
+                         "hit_rate": round(row["dealt"] / damage / max(row["shots"], 1), 4)}
+    return out
+
+
+def save(path, trainer):
+    partial = path.with_suffix(".partial")
+    torch.save({"teacher": trainer.teacher.state_dict(), "optimizer": trainer.optimizer.state_dict(),
+                "steps": trainer.steps, "skill": trainer.skill, "settings": asdict(trainer.settings),
+                "inputs": STATE + PRIVILEGED, "actions": ACTIONS}, partial)
+    partial.replace(path)
+
+
+def load(path, device="cuda:0"):
+    """A trained teacher, and everything else in its checkpoint."""
+    kept = torch.load(path, map_location=device, weights_only=True)
+    if tuple(kept["inputs"]) != STATE + PRIVILEGED or tuple(kept["actions"]) != ACTIONS:
+        raise ValueError(f"{path} was trained on other observations or actions")
+    teacher = Teacher().to(device)
+    teacher.load_state_dict(kept["teacher"])
+    return teacher, kept
+
+
+def train(name, hours, start=None, seed=0, **changes):
+    from .duel_gpu import DuelBatch
+    folder = RUNS / name
+    folder.mkdir(parents=True, exist_ok=start is not None and Path(start).parent.resolve() == folder.resolve())
+    torch.manual_seed(seed)
+    settings = Settings(**changes)
+    env = DuelBatch(settings.worlds, "still", privileged=True, seed=seed)
+    teacher, kept = load(start) if start else (Teacher().to(env.device), None)
+    trainer = Trainer(env, teacher, settings)
+    if kept:
+        trainer.optimizer.load_state_dict(kept["optimizer"])
+        trainer.steps, trainer.skill = kept["steps"], kept["skill"]
+        trainer.mix()
+        trainer.x = inputs(env.reset())
+        env.stagger()
+    else:
+        teacher.learn_scale(trainer.collect()[0])
+    begun = saved = reported = time.time()
+    steps = trainer.steps
+    with open(folder / "log.jsonl", "a") as log:
+        while time.time() - begun < hours * 3600:
+            news = trainer.update(trainer.collect())
+            now = time.time()
+            if now - reported > 20:
+                news.update(trainer.report(), steps=trainer.steps, skill=round(trainer.skill, 3),
+                            minutes=round((now - begun) / 60, 2),
+                            steps_per_second=round((trainer.steps - steps) / (now - reported)))
+                reported, steps = now, trainer.steps
+                log.write(json.dumps(news) + "\n")
+                log.flush()
+                print(describe(news), flush=True)
+            if now - saved > 300:
+                save(folder / "latest.pt", trainer)
+                saved = now
+    save(folder / "latest.pt", trainer)
+
+
+def describe(news):
+    parts = [f"{news['minutes']:6.1f} min {news['steps'] / 1e6:7.1f}M steps, skill {news['skill']:.2f}, "
+             f"off by {math.degrees(news['aim_error']):.0f} deg, clear {news['clear']:.0%}"]
+    for name in OPPONENTS:
+        if name in news:
+            r = news[name]
+            parts.append(f"{name} won {r['won']:.0%} lost {r['lost']:.0%} dealt {r['dealt']:.0f} taken {r['taken']:.0f} "
+                         f"hits {r['hit_rate']:.0%}")
+    return " | ".join(parts)
+
+
+@torch.no_grad()
+def evaluate(player, matches=256, seed=1, device="cuda:0", **config):
+    """Full matches against each opponent, from the same starts for the same
+    seed. player: inputs (matches x INPUTS) to actions."""
+    from .duel_gpu import DuelBatch
+    worlds = matches * len(OPPONENTS)
+    env = DuelBatch(worlds, dict.fromkeys(OPPONENTS, 1), privileged=True, seed=seed, device=device, **config)
+    env.fight.opponent.assign(torch.arange(len(OPPONENTS)).repeat_interleave(matches).int().numpy())
+    x, kind = inputs(env._observation()), env.opponent.clone()
+    tally = torch.zeros(len(OPPONENTS), len(TALLY), device=device)
+    sums, on = torch.zeros(worlds, 2, device=device), torch.ones(worlds, dtype=bool, device=device)
+    while on.any():
+        obs, _, done, info = env.step(player(x))
+        x = inputs(obs)
+        sums += torch.stack([info["damage_dealt"], info["damage_taken"]], -1) * on[:, None]
+        row = torch.stack([torch.ones_like(info["won"]), info["won"], (info["hp"] < info["enemy_hp"]).float(),
+                           *sums.unbind(-1), info["shots"], info["seconds"], info["broken"]], -1)
+        tally.index_add_(0, kind, row * (done & on)[:, None])
+        on &= ~done
+    return summary(tally, env.cfg.game_damage)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="python -m e2e_control.teacher")
+    commands = parser.add_subparsers(dest="command", required=True)
+    training = commands.add_parser("train")
+    training.add_argument("name", help="the run's folder under runs/")
+    training.add_argument("--hours", type=float, default=2.)
+    training.add_argument("--start", help="a checkpoint to go on from")
+    training.add_argument("--seed", type=int, default=0)
+    scoring = commands.add_parser("evaluate")
+    scoring.add_argument("checkpoint")
+    scoring.add_argument("--matches", type=int, default=256, help="against each opponent")
+    args = parser.parse_args()
+    if args.command == "train":
+        train(args.name, args.hours, args.start, args.seed)
+    else:
+        for name, result in evaluate(load(args.checkpoint)[0], args.matches).items():
+            print(f"{name:6}", "  ".join(f"{key} {value:g}" for key, value in result.items()))
+
+
+if __name__ == "__main__":
+    main()

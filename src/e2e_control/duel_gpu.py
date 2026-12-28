@@ -789,6 +789,12 @@ class DuelBatch:
         cumulative[np.flatnonzero(weights)[-1]:] = 2  # rounding never draws one with no chance
         self._odds.assign(cumulative.astype(np.float32))
 
+    def stagger(self):
+        """Make the matches just reset end at different times, as if each had
+        already run a random part of its length."""
+        ticks = round(self.cfg.match_seconds * CONTROL_HZ)
+        wp.to_torch(self.fight.tick).random_(0, ticks)
+
     @property
     def opponent(self):
         """The index in OPPONENTS of each match's opponent."""
