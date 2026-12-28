@@ -1,0 +1,103 @@
+# E2E robot control
+
+An end-to-end model that drives, aims and shoots the team's IN26 infantry, trained
+in the MuJoCo simulator from
+[tr-autonomy-comp-2026](https://github.com/Triton-Robotics/tr-autonomy-comp-2026).
+
+## Setup
+
+Needs Python 3.12, [uv](https://docs.astral.sh/uv/), an EGL-capable GPU driver, and
+SSH access to the team repo.
+
+```bash
+git submodule update --init
+uv sync
+uv run pytest
+```
+
+ROS is not needed.
+
+## Layout
+
+| Path | |
+|---|---|
+| `src/e2e_control/sim.py` | Sets up a match with the IN26 and the real 85 degree lens |
+| `src/e2e_control/duel.py` | The 1v1 environment, one match at a time on the CPU. The reference |
+| `src/e2e_control/duel_gpu.py` | The same 1v1, thousands of matches at once on the GPU. For training |
+| `src/e2e_control/camera_gpu.py` | Its camera |
+| `tests/` | Tests, including the GPU version against the CPU one |
+| `external/tr-autonomy/` | The team repo, pinned to one commit |
+
+`uv sync` puts the simulator (`tr_simulation_mujoco`) on the path straight from the
+submodule, so there is no second copy to keep up to date.
+
+## The 1v1 environment
+
+```python
+from e2e_control.duel import DuelEnv
+
+env = DuelEnv(opponent="bot")  # or "still"
+obs, info = env.reset(seed=0)
+obs, reward, over, truncated, info = env.step(env.action_space.sample())
+```
+
+Two IN26s start at random places and fight for up to 60 seconds. It is a
+[gymnasium](https://gymnasium.farama.org) environment that runs at 30 steps per
+simulated second.
+
+- **Observations:** `image`, the front camera, and `state`, what the robot's serial
+  link, lidar odometry and referee data already provide (`STATE` lists it).
+  `privileged=True` adds the opponent's true state for training aids; never feed it to a
+  model meant for the robot.
+- **Actions**, each from -1 to 1: drive forward and left, spin the chassis, turn the
+  turret in yaw and pitch, and fire (`ACTIONS`, `SCALE`).
+- **Reward:** the share of the opponent's HP taken, less the share lost, and 1 for
+  winning or -1 for losing.
+
+Not modelled yet: latency, sensor noise, lens distortion and varied lighting.
+
+### On the GPU
+
+```python
+from e2e_control.duel_gpu import DuelBatch
+
+env = DuelBatch(2048, opponent="bot", image_size=(240, 150))  # or None: no camera
+obs, reward, over, info = env.step(actions)  # torch tensors on the GPU, a row per match
+```
+
+The physics is [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp); the wheel
+control, balls, rules, bot, camera exposure and scoring are GPU copies of the simulator's
+code. From the same state, a step scores exactly as on the CPU. A change to any of those
+parts of the simulator has to be copied into `duel_gpu.py` or `camera_gpu.py`;
+`tests/test_duel_gpu.py` fails until it is.
+
+- A match that ends starts again by itself: its `reward`, `over` and `info` belong to the
+  old match, its `obs` to the new one.
+- Very rarely (about once in 3 million steps) the physics of a match breaks down. It
+  then ends with no result and `info["broken"]` set.
+- Shadows are off unless `shadows=True`.
+- The first start compiles the GPU code, which takes a minute or two.
+
+Steps a second on an RTX 4090:
+
+| Camera | Matches | Steps/s |
+| --- | --- | --- |
+| None | 2,048 | 53,000 |
+| None | 8,192 | 72,000 |
+| 240 x 150 | 2,048 | 42,000 |
+| 480 x 300 | 2,048 | 23,000 |
+
+### On the CPU
+
+Each environment uses one CPU core. On an i9-12900K, 16 in parallel give about 1,800
+steps a second with the camera at 480 x 300, and 2,800 without it.
+
+## Changing the simulator
+
+Simulator changes belong in the team repo, through a PR there. To use one here before
+it merges, check out its branch inside `external/tr-autonomy`, push it, and commit the
+new submodule pin in this repo. To move to the team's latest `main`:
+
+```bash
+git submodule update --remote external/tr-autonomy
+```
