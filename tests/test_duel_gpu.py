@@ -14,6 +14,7 @@ import warp as wp
 
 from e2e_control.duel import ACTIONS, OPPONENTS, PRIVILEGED, SCALE, STATE, DuelEnv
 from e2e_control.duel_gpu import BALLS, DuelBatch
+from test_duel import gunner
 
 
 def numpy(tensor):
@@ -50,11 +51,13 @@ def load(batch, matches):
         batch._refresh()
 
 
-@pytest.fixture(scope="module", params=["bot", "mover"])
+@pytest.fixture(scope="module", params=["bot", "mover", "rival"])
 def played(request):
     """An opponent, and single steps out of CPU matches between it and a player
     that drives at random, aims well and fires: (before, action, outcome, after)."""
-    env, rng, steps = DuelEnv(request.param, image_size=None, privileged=True, seconds=8), np.random.default_rng(3), []
+    told = []
+    opponent = (lambda obs: told.append(gunner(obs)) or told[-1]) if request.param == "rival" else request.param
+    env, rng, steps = DuelEnv(opponent, image_size=None, privileged=True, seconds=8), np.random.default_rng(3), []
     for seed in (0, 200, 201, 202):
         env.reset(seed=seed)
         over = False
@@ -64,13 +67,15 @@ def played(request):
             point = env.match.plate(0, 1)
             point[2] += env.match.drop(0, point)
             to_go = point - env.sim.data.xpos[env.sim.robots[0].tilt]
-            turn = (math.remainder(math.atan2(to_go[1], to_go[0]) - env._aim[0], 2 * math.pi),
-                    math.atan2(to_go[2], math.hypot(*to_go[:2])) - env._aim[1])
+            turn = (math.remainder(math.atan2(to_go[1], to_go[0]) - env._aim[0, 0], 2 * math.pi),
+                    math.atan2(to_go[2], math.hypot(*to_go[:2])) - env._aim[0, 1])
             action = np.array([*drive, *np.clip(np.array(turn) * 30 / SCALE[3:], -1, 1), 1], np.float32)
             before = snapshot(env)
             outcome = env.step(action)
             over = outcome[2]
+            action = np.array([action, told[-1] if told else 0 * action], np.float32)
             after = snapshot(env)
+            after["rival"] = {"state": env._state(1), "privileged": env._privileged(1)}
             # Each version draws the mover's next motion itself.
             if over or (before["motion"] == after["motion"]).all():
                 steps.append((before, action, outcome, after))
@@ -79,9 +84,9 @@ def played(request):
 
 def test_every_step_goes_as_on_the_cpu(played):
     opponent, played = played
-    batch = DuelBatch(len(played), opponent, privileged=True, seconds=8)
+    batch = DuelBatch(len(played), opponent, privileged=True, seconds=8, rival=True)
     load(batch, [before for before, *_ in played])
-    obs, reward, done, info = batch.step(np.array([action for _, action, *_ in played]))
+    obs, reward, done, info = batch.step(*np.array([action for _, action, *_ in played]).swapaxes(0, 1))
     outcomes, after = [outcome for *_, outcome, _ in played], [after for *_, after in played]
     # The score is the same to the last hit, and there was one to compare.
     np.testing.assert_allclose(numpy(reward), [o[1] for o in outcomes], atol=1e-6)
@@ -92,11 +97,12 @@ def test_every_step_goes_as_on_the_cpu(played):
     assert not numpy(info["broken"]).any() and not numpy(info["overflow"]).any()
     # So is what the model sees, except where a match restarted.
     on = ~numpy(done)
-    for key, names in (("state", STATE), ("privileged", PRIVILEGED)):
-        error = np.abs(numpy(obs[key]) - [o[0][key] for o in outcomes])[on]
-        assert np.median(error, axis=0).max() < 1e-4
-        for name, worst in zip(names, np.percentile(error, 99, axis=0)):
-            assert worst < .05, name
+    for seen, expected in ((obs, [o[0] for o in outcomes]), (obs["rival"], [a["rival"] for a in after])):
+        for key, names in (("state", STATE), ("privileged", PRIVILEGED)):
+            error = np.abs(numpy(seen[key]) - [e[key] for e in expected])[on]
+            assert np.median(error, axis=0).max() < 1e-4
+            for name, worst in zip(names, np.percentile(error, 99, axis=0)):
+                assert worst < .05, name
     # And the balls: as many, in the same places. Rounding decides where one
     # goes that strikes an edge or jams in a corner, so a few may differ.
     owner, place = batch.fight.ball_owner.numpy(), batch.fight.ball.numpy()
@@ -152,7 +158,7 @@ def test_opponents_are_drawn_by_their_odds_and_do_what_they_should():
     assert driven[mover].median() > 1.5 and not fired[mover].any()
     assert fired[bot].median() >= 2
     assert (batch.opponent == OPPONENTS.index("mover")).all()
-    for wrong in ("tank", {"still": 0}, {"still": 1, "tank": 1}, {"still": 2, "bot": -1}):
+    for wrong in ("tank", {"still": 0}, {"still": 1, "tank": 1}, {"still": 2, "bot": -1}, "rival"):
         with pytest.raises(ValueError):
             batch.set_opponent(wrong)
 

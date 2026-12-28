@@ -36,7 +36,7 @@ def aim_at_enemy(env):
     point = match.plate(0, 1)
     point[2] += match.drop(0, point)
     delta = point - match.sim.data.xpos[match.sim.robots[0].tilt]
-    env._aim[:] = math.atan2(delta[1], delta[0]), math.atan2(delta[2], math.hypot(delta[0], delta[1]))
+    env._aim[0] = math.atan2(delta[1], delta[0]), math.atan2(delta[2], math.hypot(delta[0], delta[1]))
 
 
 def test_it_is_a_valid_gymnasium_environment():
@@ -162,7 +162,7 @@ def test_the_truth_about_the_plate_says_where_to_aim_and_whether_a_wall_is_in_th
         # Turn and rise by what it says, again as the muzzle moves with the
         # turret, and the barrel is on the plate.
         for _ in range(3):
-            still._aim += truth(obs, "plate_yaw"), truth(obs, "plate_pitch")
+            still._aim[0] += truth(obs, "plate_yaw"), truth(obs, "plate_pitch")
             for _ in range(30):
                 obs, *_ = still.step(action())
         assert truth(obs, "aim_error") < .02
@@ -175,6 +175,37 @@ def test_the_truth_about_the_plate_says_where_to_aim_and_whether_a_wall_is_in_th
         assert dealt > 0 or not clear[-1], seed
         over += dealt > 0 and not clear[-1]
     assert 5 < sum(clear) < 25 and over <= 1
+
+
+def gunner(obs):
+    """A player that weaves, turns onto the opponent's plate and holds the trigger."""
+    s, p = (dict(zip(names, map(float, values))) for names, values in (
+        (STATE, obs["state"]), (PRIVILEGED, obs["privileged"])))
+    turn = np.array([p["plate_yaw"] - s["yaw_to_go"], p["plate_pitch"] - s["pitch_to_go"]]) * 30 / SCALE[3:]
+    wave = 60 * s["time_left"]
+    return np.array([math.sin(wave), math.cos(1.3 * wave), math.sin(.4 * wave), *turn, 1])
+
+
+def test_a_rival_sees_and_plays_as_the_player_does():
+    seen = []
+    env = DuelEnv(lambda obs: seen.append(obs) or gunner(obs), image_size=None, privileged=True, random_spawns=False)
+    mine, _ = env.reset(seed=0)
+    env.step(action())
+    # They start as mirror images, so each sees what the other does.
+    for name in ("enemy_forward", "enemy_left", "enemy_up", "enemy_hp", "clear_shot", "plate_yaw"):
+        assert truth(seen[0], name) == pytest.approx(truth(mine, name), abs=2e-3), name
+    assert (state(mine, "team"), state(seen[0], "team")) == (1, -1)
+    taken = 0
+    for _ in range(8 * 30):
+        obs, *_, info = env.step(action())
+        taken += info["damage_taken"]
+    # It hits a player that stands still, and knows both sides of the story.
+    assert taken >= 60 and state(seen[-1], "hp") == 1
+    assert truth(seen[-1], "enemy_hp") == pytest.approx(state(obs, "hp"), abs=.05)
+    assert truth(obs, "enemy_ammo") < .95 and truth(obs, "enemy_aim_error") == pytest.approx(
+        truth(seen[-1], "aim_error"), abs=.05)
+    with pytest.raises(ValueError):
+        DuelEnv("rival")
 
 
 def test_the_camera_follows_the_turret():

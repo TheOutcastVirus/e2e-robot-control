@@ -57,7 +57,8 @@ SPAWN_GAP = 1.5  # least distance between them, m
 
 # "still" does nothing. "mover" drives, strafes and spins at random with its
 # turret on the player, and never fires. "bot" is the arcade's, which does.
-OPPONENTS = ("still", "mover", "bot")
+# "rival" is another player, with the same view of the match and the same controls.
+OPPONENTS = ("still", "mover", "bot", "rival")
 # The mover heads for a random place at a share of full speed, spinning or
 # not, and picks again after a while.
 MOVER_SPEED, MOVER_SECONDS, MOVER_SPINS = (.3, 1.), (.4, 2.), .6
@@ -69,12 +70,15 @@ class Duel(Match):
 
     opponent = "bot"
     motion = 0., 0., 0., 0.  # the mover's velocity in the world, its spin, and until when
+    told = None  # the rival's command, as the player's
 
     def _bot(self, i, positions, command):
         if self.opponent == "bot":
             super()._bot(i, positions, command)
         elif self.opponent == "mover":
             self._mover(i, positions, command)
+        elif self.opponent == "rival":
+            command[:] = self.told
 
     def _mover(self, i, positions, command):
         rng = self.rng
@@ -126,11 +130,14 @@ class DuelEnv(gym.Env):
 
     def __init__(self, opponent="bot", image_size=(480, 300), blue=True, seconds=60,
                  random_spawns=True, privileged=False, **config):
-        """image_size: (width, height), or None to play without the camera,
+        """opponent: one of OPPONENTS, where a rival is given as a function from
+        its own observation, {"state", "privileged"}, to its action.
+        image_size: (width, height), or None to play without the camera,
         about 1.5 times as fast. privileged: also observe PRIVILEGED; never feed
         it to a model meant for the robot. config: simulator Config fields."""
-        if opponent not in OPPONENTS:
-            raise ValueError(f"opponent must be one of {', '.join(OPPONENTS)}")
+        self.rival = opponent if callable(opponent) else None
+        if not self.rival and opponent not in OPPONENTS[:-1]:
+            raise ValueError(f"opponent must be one of {', '.join(OPPONENTS[:-1])}, or a function")
         width, height = image_size or (480, 300)
         self.cfg = match_config(width, height, **{
             "player_controller": "ros", "game_roster": "in26/in26", "game_ball_physics": False,
@@ -138,7 +145,7 @@ class DuelEnv(gym.Env):
             "enable_cv_cam": image_size is not None, **config})
         self.sim = Simulation(self.cfg, ARENA)
         self.match = Duel(self.sim, self.cfg)
-        self.match.opponent = opponent
+        self.match.opponent = "rival" if self.rival else opponent
         self.random_spawns, self.privileged = random_spawns, privileged
         self.renderers = Renderers(self.sim, self.cfg) if image_size else None
         self._floor = self.sim.model.geom("floor").id
@@ -149,8 +156,10 @@ class DuelEnv(gym.Env):
         if image_size:
             spaces["image"] = gym.spaces.Box(0, 255, (height, width, 3), np.uint8)
         self.observation_space = gym.spaces.Dict(spaces)
-        self._last = np.zeros(len(ACTIONS))
-        self._aim = np.zeros(2)  # the turret's commanded heading in the world, and elevation from level
+        # Of the player and the rival: the last action, and the turret's
+        # commanded heading in the world and elevation from level.
+        self._last = np.zeros((2, len(ACTIONS)))
+        self._aim = np.zeros((2, 2))
 
     # --- episodes
 
@@ -163,8 +172,8 @@ class DuelEnv(gym.Env):
         match.motion = Duel.motion
         if self.random_spawns:
             self._spawn()
-        self._last = np.zeros(len(ACTIONS))
-        self._aim = np.array(self._pointing(0))
+        self._last = np.zeros((2, len(ACTIONS)))
+        self._aim = np.array([self._pointing(0), self._pointing(1)])
         return self._observe(), self._info()
 
     def _spawn(self):
@@ -186,18 +195,24 @@ class DuelEnv(gym.Env):
         raise RuntimeError("no free place to spawn")
 
     def step(self, action):
-        action = np.clip(np.asarray(action, dtype=float), -1, 1)
+        actions = [action]
+        if self.rival:
+            actions.append(self.rival({"state": self._state(1), "privileged": self._privileged(1)}))
+        actions = np.clip(np.array(actions, dtype=float), -1, 1)
         match, hp = self.match, list(self.match.hp)
-        velocity = action[:5] * SCALE
         for _ in range(CONTROL_HZ // ACTION_HZ):
-            self._aim += velocity[3:] / CONTROL_HZ
-            self._aim[1] = np.clip(self._aim[1], *match.pitch_limits)
-            if match.phase == 4 and action[5] > 0:
-                match._fire(0)
-            command = np.array([*velocity[:3], *match.aim(0, *self._aim)])
-            self.sim.step(match.commands(command))
+            commands = []
+            for i, (*motion, fire) in enumerate(actions):
+                velocity = motion * SCALE
+                self._aim[i] += velocity[3:] / CONTROL_HZ
+                self._aim[i, 1] = np.clip(self._aim[i, 1], *match.pitch_limits)
+                if match.phase == 4 and fire > 0:
+                    match._fire(i)
+                commands.append(np.array([*velocity[:3], *match.aim(i, *self._aim[i])]))
+            match.told = commands[-1]
+            self.sim.step(match.commands(commands[0]))
             match.update()
-        self._last = action
+        self._last[:len(actions)] = actions
         dealt, taken = hp[1] - match.hp[1], hp[0] - match.hp[0]
         reward = (dealt - taken) / self.cfg.robot_hp
         over = match.phase == 5
@@ -218,50 +233,52 @@ class DuelEnv(gym.Env):
         return math.atan2(bore[1], bore[0]), math.asin(np.clip(bore[2], -1, 1))
 
     def _observe(self):
-        out = {"state": self._state()}
+        out = {"state": self._state(0)}
         if self.privileged:
-            out["privileged"] = self._privileged()
+            out["privileged"] = self._privileged(0)
         if self.renderers:
             out["image"] = self.renderers.capture("front").copy()
         return out
 
-    def _state(self):
-        data, robot, match = self.sim.data, self.sim.robots[0], self.match
+    def _state(self, i):
+        """STATE, for the player (0) or the rival (1)."""
+        data, robot, match = self.sim.data, self.sim.robots[i], self.match
         yaw, pitch = data.qpos[robot.qpos[3:]]
         vx, vy, spin, yaw_rate, pitch_rate = data.qvel[robot.dofs]
         c, s = turret_axes(data, robot)
-        heading, elevation = self._pointing(0)
+        heading, elevation = self._pointing(i)
         x, y = data.site_xpos[robot.lidar][:2]
         return np.array([
             math.sin(yaw), math.cos(yaw), pitch,
             yaw_rate / 5, pitch_rate / 5, c * vx + s * vy, c * vy - s * vx, spin / COMMAND_LIMITS[2],
             x / FIELD[0], y / FIELD[1], math.sin(heading), math.cos(heading), elevation,
-            math.remainder(self._aim[0] - heading, 2 * math.pi), self._aim[1] - elevation,
-            match.hp[0] / self.cfg.robot_hp, 1 if self.cfg.blue else -1,
+            math.remainder(self._aim[i, 0] - heading, 2 * math.pi), self._aim[i, 1] - elevation,
+            match.hp[i] / self.cfg.robot_hp, 1 if self.cfg.blue == (i == 0) else -1,
             1 - match.time / self.cfg.match_seconds,
-            *self._last,
+            *self._last[i],
         ], dtype=np.float32)
 
-    def _privileged(self):
-        data, match = self.sim.data, self.match
-        me, enemy = self.sim.robots
+    def _privileged(self, i):
+        """PRIVILEGED, for the player (0) or the rival (1)."""
+        data, match, j = self.sim.data, self.match, 1 - i
+        me, enemy = self.sim.robots[i], self.sim.robots[j]
         c, s = turret_axes(data, me)
         turn = np.array([[c, s], [-s, c]])
         offset = data.xpos[enemy.body] - data.xpos[me.body]
         moving = turn @ (data.qvel[enemy.dofs[:2]] - data.qvel[me.dofs[:2]])
-        heading, elevation = self._pointing(0)
-        facing = self._pointing(1)[0] - math.atan2(s, c)
-        line = match.line(0, 1)
+        heading, elevation = self._pointing(i)
+        facing = self._pointing(j)[0] - math.atan2(s, c)
+        line = match.line(i, j)
         chassis = data.qpos[enemy.qpos[2]] - math.atan2(s, c)
         return np.array([
             *(turn @ offset[:2] / 5), offset[2], *moving, math.sin(facing), math.cos(facing),
-            data.qvel[enemy.dofs[2]] / COMMAND_LIMITS[2], match.aim_error(1, 0), match.aim_error(0, 1),
-            match.hp[1] / self.cfg.robot_hp,
-            *(heat / launcher.heat_limit for heat, launcher in zip(match.heat, match.launchers)),
-            *(ammo / launcher.ammo for ammo, launcher in zip(match.ammo, match.launchers)),
+            data.qvel[enemy.dofs[2]] / COMMAND_LIMITS[2], match.aim_error(j, i), match.aim_error(i, j),
+            match.hp[j] / self.cfg.robot_hp,
+            *(match.heat[k] / match.launchers[k].heat_limit for k in (i, j)),
+            *(match.ammo[k] / match.launchers[k].ammo for k in (i, j)),
             math.remainder(math.atan2(line[1], line[0]) - heading, 2 * math.pi),
             math.atan2(line[2], math.hypot(line[0], line[1])) - elevation,
-            match.clear_shot(0, 1), math.sin(chassis), math.cos(chassis),
+            match.clear_shot(i, j), math.sin(chassis), math.cos(chassis),
         ], dtype=np.float32)
 
     def _info(self, dealt=0, taken=0):

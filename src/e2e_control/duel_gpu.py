@@ -33,7 +33,7 @@ SPAWNS = 4096  # places drawn in advance for robots to start at
 # Contacts and constraint rows a match may need; `overflow` counts matches that ran out.
 CONTACTS, ROWS = 64, 256
 PLAYING, WON, LOST, DRAW = range(4)
-STILL, MOVER, BOT = range(3)  # as in OPPONENTS
+STILL, MOVER, BOT, RIVAL = range(4)  # as in OPPONENTS
 
 _HZ = wp.constant(wp.float64(CONTROL_HZ))
 _TICK = wp.constant(1.0 / CONTROL_HZ)
@@ -121,9 +121,9 @@ class Fight:
     rng: wp.array[wp.uint32]
     tick: wp.array[int]
     winner: wp.array[int]
-    fresh: wp.array[int]  # just restarted: aim where the turret points
-    aim: wp.array[wp.vec2]  # commanded turret heading in the world, and elevation
-    last: wp.array2d[float]  # action
+    fresh: wp.array2d[int]  # just restarted: aim where the turret points
+    aim: wp.array2d[wp.vec2]  # commanded turret heading in the world, and elevation
+    last: wp.array3d[float]  # action
     command: wp.array3d[float]  # per robot: vx, vy, wz, gimbal yaw and pitch
     integral: wp.array3d[float]  # wheel speed loops
     hp: wp.array2d[int]
@@ -322,12 +322,21 @@ def _bot(P: Pose, R: Robots, G: Rules, F: Fight, w: int, now: wp.float64):
 
 
 @wp.kernel
-def _begin(action: wp.array2d[float], F: Fight):
-    w = wp.tid()
+def _begin(action: wp.array3d[float], F: Fight):
+    w, i = wp.tid()
     for k in range(6):
-        F.last[w, k] = wp.clamp(action[w, k], -1.0, 1.0)
-    for i in range(2):
-        F.before[w, i] = F.hp[w, i]
+        F.last[w, i, k] = wp.clamp(action[w, i, k], -1.0, 1.0)
+    F.before[w, i] = F.hp[w, i]
+
+
+@wp.func
+def _obey(scale: wp.array[float], P: Pose, R: Robots, F: Fight, w: int, i: int):
+    """A player's action as its robot's command."""
+    for k in range(3):
+        F.command[w, i, k] = F.last[w, i, k] * scale[k]
+    gimbal = _aim(P, R, w, i, F.aim[w, i][0], F.aim[w, i][1])
+    F.command[w, i, 3] = gimbal[0]
+    F.command[w, i, 4] = gimbal[1]
 
 
 @wp.kernel
@@ -335,30 +344,29 @@ def _control(scale: wp.array[float], P: Pose, R: Robots, G: Rules, F: Fight):
     """What DuelEnv.step and Match.commands decide before each control step."""
     w = wp.tid()
     now = wp.float64(F.tick[w]) / _HZ
-    aim = F.aim[w] + _TICK * wp.vec2(F.last[w, 3] * scale[3], F.last[w, 4] * scale[4])
-    aim = wp.vec2(aim[0], wp.clamp(aim[1], R.pitch_low, R.pitch_high))
-    F.aim[w] = aim
     # Everything holds still unless told otherwise below.
     for i in range(2):
+        aim = F.aim[w, i] + _TICK * wp.vec2(F.last[w, i, 3] * scale[3], F.last[w, i, 4] * scale[4])
+        F.aim[w, i] = wp.vec2(aim[0], wp.clamp(aim[1], R.pitch_low, R.pitch_high))
         for k in range(3):
             F.command[w, i, k] = 0.0
         for k in range(3, 5):
             F.command[w, i, k] = P.qpos[w, R.qpos[i, k]]
     if F.winner[w] != PLAYING:
         return
-    if F.last[w, 5] > 0.0:
+    if F.last[w, 0, 5] > 0.0:
         _fire(P, R, G, F, w, 0, now)
+    if F.opponent[w] == RIVAL and F.last[w, 1, 5] > 0.0:
+        _fire(P, R, G, F, w, 1, now)
     for i in range(2):
         F.heat[w, i] = wp.max(0.0, F.heat[w, i] - G.cooling * _TICK)
-    for k in range(3):
-        F.command[w, 0, k] = F.last[w, k] * scale[k]
-    gimbal = _aim(P, R, w, 0, aim[0], aim[1])
-    F.command[w, 0, 3] = gimbal[0]
-    F.command[w, 0, 4] = gimbal[1]
+    _obey(scale, P, R, F, w, 0)
     if F.opponent[w] == BOT:
         _bot(P, R, G, F, w, now)
     elif F.opponent[w] == MOVER:
         _mover(P, R, G, F, w, float(now))
+    elif F.opponent[w] == RIVAL:
+        _obey(scale, P, R, F, w, 1)
 
 
 @wp.kernel
@@ -630,17 +638,18 @@ def _restart(done: wp.array[bool], start: wp.array[float], spawns: wp.array2d[wp
         F.ammo[w, i] = G.ammo
         F.heat[w, i] = 0.0
         F.ready[w, i] = wp.float64(0.0)
-    for k in range(6):
-        F.last[w, k] = 0.0
+        F.fresh[w, i] = 1
+        for k in range(6):
+            F.last[w, i, k] = 0.0
     for k in range(BALLS):
         F.ball_owner[w, k] = -1
     F.spread[w] = wp.randf(rng, -0.23, 0.23)
     F.motion[w] = wp.vec4()
     drawn = wp.randf(rng)
-    F.opponent[w] = wp.where(drawn < odds[0], STILL, wp.where(drawn < odds[1], MOVER, BOT))
+    F.opponent[w] = wp.where(drawn < odds[0], STILL, wp.where(drawn < odds[1], MOVER, wp.where(
+        drawn < odds[2], BOT, RIVAL)))
     F.tick[w] = 0
     F.winner[w] = PLAYING
-    F.fresh[w] = 1
     F.rng[w] = rng
     overflow[w] = 0
 
@@ -655,70 +664,73 @@ def _clear_shot(P: Pose, R: Robots, S: Solids, w: int, i: int, j: int, plate: wp
 
 
 @wp.kernel
-def _observe(P: Pose, R: Robots, S: Solids, G: Rules, F: Fight, state: wp.array2d[float], privileged: wp.array2d[float]):
-    """DuelEnv._state and DuelEnv._privileged."""
-    w = wp.tid()
-    bore = _bore(P, R, w, 0)
+def _observe(P: Pose, R: Robots, S: Solids, G: Rules, F: Fight, state: wp.array3d[float],
+             privileged: wp.array3d[float]):
+    """DuelEnv._state and DuelEnv._privileged, for robot i against robot j."""
+    w, i = wp.tid()
+    j = 1 - i
+    bore = _bore(P, R, w, i)
     heading, elevation = wp.atan2(bore[1], bore[0]), wp.asin(wp.clamp(bore[2], -1.0, 1.0))
-    if F.fresh[w] != 0:
-        F.aim[w] = wp.vec2(heading, elevation)
-        F.fresh[w] = 0
-    yaw = P.qpos[w, R.qpos[0, 3]]
-    turret = _turret(P, R, w, 0)
+    if F.fresh[w, i] != 0:
+        F.aim[w, i] = wp.vec2(heading, elevation)
+        F.fresh[w, i] = 0
+    yaw = P.qpos[w, R.qpos[i, 3]]
+    turret = _turret(P, R, w, i)
     c, s = turret[0], turret[1]
-    vx = P.qvel[w, R.dofs[0, 0]]
-    vy = P.qvel[w, R.dofs[0, 1]]
-    where = P.site_xpos[w, R.lidar[0]]
+    vx = P.qvel[w, R.dofs[i, 0]]
+    vy = P.qvel[w, R.dofs[i, 1]]
+    where = P.site_xpos[w, R.lidar[i]]
     spin = wp.static(float(COMMAND_LIMITS[2]))
-    state[w, 0] = wp.sin(yaw)
-    state[w, 1] = wp.cos(yaw)
-    state[w, 2] = P.qpos[w, R.qpos[0, 4]]
-    state[w, 3] = P.qvel[w, R.dofs[0, 3]] / 5.0
-    state[w, 4] = P.qvel[w, R.dofs[0, 4]] / 5.0
-    state[w, 5] = c * vx + s * vy
-    state[w, 6] = c * vy - s * vx
-    state[w, 7] = P.qvel[w, R.dofs[0, 2]] / spin
-    state[w, 8] = where[0] / wp.static(FIELD[0])
-    state[w, 9] = where[1] / wp.static(FIELD[1])
-    state[w, 10] = wp.sin(heading)
-    state[w, 11] = wp.cos(heading)
-    state[w, 12] = elevation
-    state[w, 13] = _wrap(F.aim[w][0] - heading)
-    state[w, 14] = F.aim[w][1] - elevation
-    state[w, 15] = float(F.hp[w, 0]) / float(G.hp)
-    state[w, 16] = G.team
-    state[w, 17] = 1.0 - float(wp.float64(F.tick[w]) / _HZ / G.seconds)
+    state[w, i, 0] = wp.sin(yaw)
+    state[w, i, 1] = wp.cos(yaw)
+    state[w, i, 2] = P.qpos[w, R.qpos[i, 4]]
+    state[w, i, 3] = P.qvel[w, R.dofs[i, 3]] / 5.0
+    state[w, i, 4] = P.qvel[w, R.dofs[i, 4]] / 5.0
+    state[w, i, 5] = c * vx + s * vy
+    state[w, i, 6] = c * vy - s * vx
+    state[w, i, 7] = P.qvel[w, R.dofs[i, 2]] / spin
+    state[w, i, 8] = where[0] / wp.static(FIELD[0])
+    state[w, i, 9] = where[1] / wp.static(FIELD[1])
+    state[w, i, 10] = wp.sin(heading)
+    state[w, i, 11] = wp.cos(heading)
+    state[w, i, 12] = elevation
+    state[w, i, 13] = _wrap(F.aim[w, i][0] - heading)
+    state[w, i, 14] = F.aim[w, i][1] - elevation
+    state[w, i, 15] = float(F.hp[w, i]) / float(G.hp)
+    state[w, i, 16] = wp.where(i == 0, G.team, -G.team)
+    state[w, i, 17] = 1.0 - float(wp.float64(F.tick[w]) / _HZ / G.seconds)
     for k in range(6):
-        state[w, 18 + k] = F.last[w, k]
+        state[w, i, 18 + k] = F.last[w, i, k]
     if privileged.shape[0] == 0:
         return
-    offset = P.xpos[w, R.body[1]] - P.xpos[w, R.body[0]]
-    mx, my = P.qvel[w, R.dofs[1, 0]] - vx, P.qvel[w, R.dofs[1, 1]] - vy
-    enemy = _bore(P, R, w, 1)
+    offset = P.xpos[w, R.body[j]] - P.xpos[w, R.body[i]]
+    mx, my = P.qvel[w, R.dofs[j, 0]] - vx, P.qvel[w, R.dofs[j, 1]] - vy
+    enemy = _bore(P, R, w, j)
     facing = wp.atan2(enemy[1], enemy[0]) - wp.atan2(s, c)
-    privileged[w, 0] = (c * offset[0] + s * offset[1]) / 5.0
-    privileged[w, 1] = (c * offset[1] - s * offset[0]) / 5.0
-    privileged[w, 2] = offset[2]
-    privileged[w, 3] = c * mx + s * my
-    privileged[w, 4] = c * my - s * mx
-    privileged[w, 5] = wp.sin(facing)
-    privileged[w, 6] = wp.cos(facing)
-    privileged[w, 7] = P.qvel[w, R.dofs[1, 2]] / spin
-    plate = _plate(P, R, w, 0, 1)
-    point = _raised(P, R, G, w, 0, plate)
-    privileged[w, 8] = _off(P, R, w, 1, _raised(P, R, G, w, 1, _plate(P, R, w, 1, 0)))
-    privileged[w, 9] = _off(P, R, w, 0, point)
-    privileged[w, 10] = float(F.hp[w, 1]) / float(G.hp)
-    for i in range(2):
-        privileged[w, 11 + i] = F.heat[w, i] / G.heat_limit
-        privileged[w, 13 + i] = float(F.ammo[w, i]) / float(G.ammo)
-    line = point - P.site_xpos[w, R.muzzle[0]]
-    privileged[w, 15] = _wrap(wp.atan2(line[1], line[0]) - heading)
-    privileged[w, 16] = wp.atan2(line[2], wp.length(wp.vec2(line[0], line[1]))) - elevation
-    privileged[w, 17] = wp.where(_clear_shot(P, R, S, w, 0, 1, plate), 1.0, 0.0)
-    chassis = P.qpos[w, R.qpos[1, 2]] - wp.atan2(s, c)
-    privileged[w, 18] = wp.sin(chassis)
-    privileged[w, 19] = wp.cos(chassis)
+    plate = _plate(P, R, w, i, j)
+    point = _raised(P, R, G, w, i, plate)
+    line = point - P.site_xpos[w, R.muzzle[i]]
+    chassis = P.qpos[w, R.qpos[j, 2]] - wp.atan2(s, c)
+    privileged[w, i, 0] = (c * offset[0] + s * offset[1]) / 5.0
+    privileged[w, i, 1] = (c * offset[1] - s * offset[0]) / 5.0
+    privileged[w, i, 2] = offset[2]
+    privileged[w, i, 3] = c * mx + s * my
+    privileged[w, i, 4] = c * my - s * mx
+    privileged[w, i, 5] = wp.sin(facing)
+    privileged[w, i, 6] = wp.cos(facing)
+    privileged[w, i, 7] = P.qvel[w, R.dofs[j, 2]] / spin
+    privileged[w, i, 8] = _off(P, R, w, j, _raised(P, R, G, w, j, _plate(P, R, w, j, i)))
+    privileged[w, i, 9] = _off(P, R, w, i, point)
+    privileged[w, i, 10] = float(F.hp[w, j]) / float(G.hp)
+    privileged[w, i, 11] = F.heat[w, i] / G.heat_limit
+    privileged[w, i, 12] = F.heat[w, j] / G.heat_limit
+    privileged[w, i, 13] = float(F.ammo[w, i]) / float(G.ammo)
+    privileged[w, i, 14] = float(F.ammo[w, j]) / float(G.ammo)
+    privileged[w, i, 15] = _wrap(wp.atan2(line[1], line[0]) - heading)
+    privileged[w, i, 16] = wp.atan2(line[2], wp.length(wp.vec2(line[0], line[1]))) - elevation
+    privileged[w, i, 17] = wp.where(_clear_shot(P, R, S, w, i, j, plate), 1.0, 0.0)
+    privileged[w, i, 18] = wp.sin(chassis)
+    privileged[w, i, 19] = wp.cos(chassis)
 
 
 # `opponent` is the index in OPPONENTS of the one just played.
@@ -732,10 +744,11 @@ class DuelBatch:
     not play them out the same."""
 
     def __init__(self, worlds, opponent="bot", image_size=None, blue=True, seconds=60, random_spawns=True,
-                 privileged=False, shadows=False, seed=0, device="cuda:0", **config):
+                 privileged=False, rival=False, shadows=False, seed=0, device="cuda:0", **config):
         """As DuelEnv, but the camera is off unless image_size is given, and
         draws no shadows unless asked. opponent: also a mix, as the odds of
-        each: {"still": 1, "mover": 1, "bot": 2}."""
+        each: {"still": 1, "mover": 1, "bot": 2}. rival: let step() play the
+        opponents called "rival" too; obs["rival"] is then their observation."""
         width, height = image_size or (480, 300)
         self.cfg = match_config(width, height, **{
             "player_controller": "ros", "game_roster": "in26/in26", "game_ball_physics": False,
@@ -762,13 +775,14 @@ class DuelBatch:
             self._start = wp.array(self.sim.data.qpos, dtype=float)
             self._spawns = wp.array(self._draw_spawns(random_spawns, seed), dtype=wp.vec4)
             self._scale = wp.array(SCALE, dtype=float)
+            self.sides = 2 if rival else 1
             self._odds = wp.zeros(len(OPPONENTS), dtype=float)
             self.set_opponent(opponent)
-            self._action = wp.zeros((worlds, len(ACTIONS)), dtype=float)
+            self._action = wp.zeros((worlds, 2, len(ACTIONS)), dtype=float)
             self._reward, self._done = wp.zeros(worlds, dtype=float), wp.zeros(worlds, dtype=bool)
             self._info = wp.zeros((worlds, len(INFO)), dtype=float)
-            self._state = wp.zeros((worlds, len(STATE)), dtype=float)
-            self._privileged = wp.zeros((worlds if privileged else 0, len(PRIVILEGED)), dtype=float)
+            self._state = wp.zeros((worlds, self.sides, len(STATE)), dtype=float)
+            self._privileged = wp.zeros((worlds if privileged else 0, self.sides, len(PRIVILEGED)), dtype=float)
             self.camera = None
             if image_size:
                 from .camera_gpu import BatchCamera
@@ -785,6 +799,8 @@ class DuelBatch:
         weights = np.array([odds.get(name, 0) for name in OPPONENTS], float)
         if set(odds) - set(OPPONENTS) or weights.min() < 0 or weights.sum() <= 0:
             raise ValueError(f"opponent must be one of {', '.join(OPPONENTS)}, or the odds of each")
+        if weights[RIVAL] and self.sides == 1:
+            raise ValueError("a rival needs DuelBatch(rival=True)")
         cumulative = np.cumsum(weights / weights.sum())
         cumulative[np.flatnonzero(weights)[-1]:] = 2  # rounding never draws one with no chance
         self._odds.assign(cumulative.astype(np.float32))
@@ -810,12 +826,14 @@ class DuelBatch:
         self._draw()
         return self._observation()
 
-    def step(self, action):
-        """`action`: worlds x 6 (ACTIONS). Returns observation, reward, done and info."""
-        action = torch.as_tensor(action, dtype=torch.float32, device=self.device)
-        if action.shape != (self.worlds, len(ACTIONS)):
-            raise ValueError(f"action must be {(self.worlds, len(ACTIONS))}, not {tuple(action.shape)}")
-        wp.to_torch(self._action).copy_(torch.nan_to_num(action))
+    def step(self, action, rival=None):
+        """`action`, and `rival` for the rivals': worlds x 6 (ACTIONS). Returns
+        observation, reward, done and info."""
+        for side, wanted in enumerate((action, rival)[:self.sides]):
+            wanted = torch.as_tensor(wanted, dtype=torch.float32, device=self.device)
+            if wanted.shape != (self.worlds, len(ACTIONS)):
+                raise ValueError(f"action must be {(self.worlds, len(ACTIONS))}, not {tuple(wanted.shape)}")
+            wp.to_torch(self._action)[:, side] = torch.nan_to_num(wanted)
         self._launch(self._step_graph)
         self._draw()
         info = wp.to_torch(self._info).clone()
@@ -823,9 +841,12 @@ class DuelBatch:
                 {name: info[:, k] for k, name in enumerate(INFO)})
 
     def _observation(self):
-        out = {"state": wp.to_torch(self._state).clone()}
+        both = {"state": wp.to_torch(self._state).clone()}
         if self._privileged.size:
-            out["privileged"] = wp.to_torch(self._privileged).clone()
+            both["privileged"] = wp.to_torch(self._privileged).clone()
+        out = {name: values[:, 0] for name, values in both.items()}
+        if self.sides == 2:
+            out["rival"] = {name: values[:, 1] for name, values in both.items()}
         if self.camera:
             out["image"] = wp.to_torch(self.camera.image).clone()
         return out
@@ -855,7 +876,7 @@ class DuelBatch:
 
     def _advance(self):
         n, P, R, G, F = self.worlds, self._pose, self._robots, self._rules, self.fight
-        wp.launch(_begin, n, [self._action, F])
+        wp.launch(_begin, (n, 2), [self._action, F])
         for tick in range(CONTROL_HZ // ACTION_HZ):
             if tick:
                 self._refresh()
@@ -873,8 +894,8 @@ class DuelBatch:
         wp.launch(_restart, n, [self._done, self._start, self._spawns, self._robots, self._rules, self.fight,
                                 d.qpos, d.qvel, d.qacc_warmstart, d.ctrl, d.overflow, self._odds])
         self._refresh()
-        wp.launch(_observe, n, [self._pose, self._robots, self._solids, self._rules, self.fight, self._state,
-                                self._privileged])
+        wp.launch(_observe, (n, self.sides), [self._pose, self._robots, self._solids, self._rules, self.fight,
+                                              self._state, self._privileged])
 
     # --- setting up
 
@@ -938,8 +959,8 @@ class DuelBatch:
     def _new_fight(self, seed):
         n, out = self.worlds, Fight()
         for name, shape, kind in (
-                ("rng", n, wp.uint32), ("tick", n, int), ("winner", n, int), ("fresh", n, int),
-                ("aim", n, wp.vec2), ("last", (n, len(ACTIONS)), float), ("command", (n, 2, 5), float),
+                ("rng", n, wp.uint32), ("tick", n, int), ("winner", n, int), ("fresh", (n, 2), int),
+                ("aim", (n, 2), wp.vec2), ("last", (n, 2, len(ACTIONS)), float), ("command", (n, 2, 5), float),
                 ("integral", (n, 2, 4), float), ("hp", (n, 2), int), ("before", (n, 2), int), ("hits", (n, 2), int),
                 ("ammo", (n, 2), int), ("heat", (n, 2), float), ("ready", (n, 2), wp.float64), ("spread", n, float),
                 ("opponent", n, int), ("motion", n, wp.vec4),
