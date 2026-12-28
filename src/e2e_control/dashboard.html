@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teacher training</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f6f6f6; --surface: #fff; --ink: #191919; --muted: #666; --line: #e4e4e4;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --good: #0aac23;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --page: #101010; --surface: #191919; --ink: #efefef; --muted: #9c9c9c; --line: #303030;
+          --s1: #338ced; --s2: #e76624; --s3: #00a888; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.45 system-ui, sans-serif; }
+main { max-width: 1280px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 22px; font-weight: 650; margin: 0; }
+header, .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+#status { color: var(--muted); }
+#status::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  margin-right: 7px; background: var(--muted); }
+#status.live::before { background: var(--good); }
+.controls { margin: 16px 0; color: var(--muted); }
+.controls label { display: flex; align-items: center; gap: 8px; }
+select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 8px; max-width: 60vw; }
+.tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin-bottom: 12px; }
+.tile, .card { background: var(--surface); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+.tile .name { color: var(--muted); font-size: 13px; }
+.tile .value { font-size: 26px; font-weight: 600; line-height: 1.25; }
+.tile .more { color: var(--muted); font-size: 13px; }
+.tile.lead { grid-row: span 1; }
+.tile.lead .value { font-size: 48px; line-height: 1.05; }
+.grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); }
+.card h2 { font-size: 15px; font-weight: 600; margin: 0; }
+.card p { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
+.legend { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 13px; color: var(--muted); min-height: 20px; }
+.legend b, .tip b { color: var(--ink); font-weight: 600; }
+.key { display: inline-block; width: 14px; height: 2px; border-radius: 1px; vertical-align: middle; margin-right: 6px; }
+.plot { position: relative; }
+svg { display: block; width: 100%; height: 190px; touch-action: pan-y; outline-offset: 2px; }
+svg text { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tip { position: absolute; top: 6px; pointer-events: none; background: var(--surface); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 9px; font-size: 13px; color: var(--muted); white-space: nowrap; z-index: 1; }
+details { margin-top: 16px; }
+summary { cursor: pointer; color: var(--muted); }
+.scroll { overflow-x: auto; background: var(--surface); border-radius: 10px; margin-top: 8px; }
+table { border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; width: 100%; }
+th, td { text-align: right; padding: 5px 12px; border-top: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; border-top: 0; }
+#empty { color: var(--muted); padding: 40px 0; }
+[hidden] { display: none !important; }
+</style>
+<main>
+  <header><h1>Teacher training</h1><span id="status" role="status">Loading</span></header>
+  <div class="controls">
+    <label>Run <select id="run"></select></label>
+    <label>Show <select id="range">
+      <option value="0">the whole run</option><option value="60">the last hour</option>
+      <option value="15">the last 15 minutes</option></select></label>
+  </div>
+  <p id="empty" hidden>No run has reported yet. The first numbers come about a minute after training starts.</p>
+  <div id="content" hidden>
+    <div class="tiles" id="tiles"></div>
+    <div class="grid" id="grid"></div>
+    <details><summary>Table of values</summary><div class="scroll"><table id="table"></table></div></details>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const make = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+const draw = (tag, attributes, parent) => {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  parent.append(node);
+  return node;
+};
+
+const percent = v => (100 * v).toFixed(v > .995 || v < .0005 ? 0 : v < .1 ? 1 : 0) + "%";
+const whole = v => Math.round(v).toLocaleString("en-US");
+const short = v => v >= 1e9 ? (v / 1e9).toFixed(2) + "B" : v >= 1e6 ? (v / 1e6).toFixed(1) + "M"
+  : v >= 1e4 ? Math.round(v / 1e3) + "K" : whole(v);
+const clock = m => m >= 60 ? `${Math.floor(m / 60)} h ${Math.floor(m % 60)} min` : `${Math.floor(m)} min`;
+
+const OPPONENTS = [["still", "Stationary", "--s1"], ["mover", "Moving", "--s2"], ["bot", "Bot, shoots back", "--s3"]];
+const each = key => OPPONENTS.map(([name, label, color]) => ({label, color, get: r => r[name]?.[key]}));
+const one = (label, get) => [{label, color: "--s1", get}];
+const CHARTS = [
+  {title: "Matches won", note: "Share of matches, by opponent", series: each("won"), top: 1, show: percent},
+  {title: "Damage dealt", note: "HP taken off the opponent per match, out of 400", series: each("dealt"), top: 400, show: whole},
+  {title: "Hit rate", note: "Share of its balls that hit", series: each("hit_rate"), top: 1, show: percent},
+  {title: "Damage taken", note: "HP lost per match, out of 400. Only the bot shoots", series: one("Bot", r => r.bot?.taken), show: whole},
+  {title: "Match length", note: "Seconds. Shorter means faster wins; 60 is the limit", series: each("seconds"), top: 60, show: v => v.toFixed(0) + " s"},
+  {title: "Aim error", note: "Degrees off the armour plate, when nothing blocks the shot", series: one("Aim error", r => r.aim_error * 180 / Math.PI), show: v => v.toFixed(1) + "\u00b0"},
+  {title: "Clear shot", note: "Share of the time nothing blocks the shot", series: one("Clear shot", r => r.clear), top: 1, show: percent},
+  {title: "Crowding", note: "How much it drives up against the opponent; 100% is always within 1 m", series: one("Crowding", r => r.crowding), show: percent},
+  {title: "Difficulty", note: "0% is mostly stationary opponents, 100% is mostly the bot", series: one("Difficulty", r => r.skill), top: 1, show: percent},
+  {title: "Exploration", note: "How much random variation it still adds to its commands", series: one("Exploration", r => r.std.reduce((a, b) => a + b) / r.std.length), show: v => v.toFixed(2)},
+  {title: "Training speed", note: "Simulated steps per second, learning included", series: one("Steps per second", r => r.steps_per_second), show: short},
+];
+
+let run = null, rows = [], hover = null;
+
+const cards = CHARTS.map(chart => {
+  const legend = make("div", {className: "legend"}), tip = make("div", {className: "tip", hidden: true});
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("tabindex", "0");
+  svg.setAttribute("role", "img");
+  const plot = make("div", {className: "plot"}, svg, tip);
+  $("grid").append(make("section", {className: "card"}, make("h2", {textContent: chart.title}),
+    make("p", {textContent: chart.note}), legend, plot));
+  const card = {chart, legend, svg, tip};
+  svg.addEventListener("pointermove", event => point(card, nearest(card, event.offsetX)));
+  svg.addEventListener("pointerleave", () => point(null, null));
+  svg.addEventListener("focus", () => svg.matches(":focus-visible") && point(card, visible().length - 1));
+  svg.addEventListener("blur", () => point(null, null));
+  svg.addEventListener("keydown", event => {
+    const move = {ArrowLeft: -1, ArrowRight: 1}[event.key];
+    if (!move) return;
+    event.preventDefault();
+    const last = visible().length - 1;
+    point(card, Math.max(0, Math.min(last, (hover?.index ?? last) + move)));
+  });
+  return card;
+});
+
+function visible() {
+  const minutes = +$("range").value;
+  if (!minutes || !rows.length) return rows;
+  const from = rows[rows.length - 1].minutes - minutes;
+  return rows.filter(r => r.minutes >= from);
+}
+
+function nearest(card, x) {
+  let best = 0;
+  visible().forEach((r, i, all) => {
+    if (Math.abs(card.x(r.minutes) - x) < Math.abs(card.x(all[best].minutes) - x)) best = i;
+  });
+  return best;
+}
+
+function point(card, index) {
+  hover = card && visible().length ? {card, index} : null;
+  cards.forEach(mark);
+}
+
+function ticks(top, count) {
+  const rough = top / count, unit = 10 ** Math.floor(Math.log10(rough));
+  const step = [1, 2, 2.5, 5, 10].find(m => m * unit >= rough) * unit;
+  return Array.from({length: Math.floor(top / step + 1e-6) + 1}, (_, i) => i * step);
+}
+
+function plot(card) {
+  const {chart, svg, legend} = card, shown = visible();
+  svg.replaceChildren();
+  legend.replaceChildren();
+  if (!shown.length) return;
+  const width = svg.clientWidth, height = 190, left = 44, right = 10, top = 10, bottom = 26;
+  const values = chart.series.flatMap(s => shown.map(s.get)).filter(Number.isFinite);
+  const high = chart.top ?? (Math.max(...values, 0) * 1.08 || 1);
+  const from = shown[0].minutes, to = Math.max(shown[shown.length - 1].minutes, from + 1);
+  card.x = m => left + (m - from) / (to - from) * (width - left - right);
+  card.y = v => height - bottom - v / high * (height - top - bottom);
+  for (const v of ticks(high, 4)) {
+    draw("line", {x1: left, x2: width - right, y1: card.y(v), y2: card.y(v), stroke: "var(--line)"}, svg);
+    draw("text", {x: left - 8, y: card.y(v) + 4, "text-anchor": "end"}, svg).textContent = chart.show(v);
+  }
+  const span = to - from, step = ticks(span, Math.max(2, Math.min(5, width / 90)))[1] || span;
+  for (let m = Math.ceil(from / step) * step; m <= to + 1e-6; m += step) {
+    const x = card.x(m);
+    draw("text", {x, y: height - 7, "text-anchor": x > width - 34 ? "end" : "middle"}, svg).textContent =
+      `${+m.toFixed(1)} min`;
+  }
+  for (const s of chart.series) {
+    let path = "", pen = false, last;
+    for (const r of shown) {
+      const v = s.get(r);
+      if (!Number.isFinite(v)) { pen = false; continue; }
+      path += `${pen ? "L" : "M"}${card.x(r.minutes).toFixed(1)} ${card.y(Math.min(v, high)).toFixed(1)}`;
+      pen = true;
+      last = v;
+    }
+    draw("path", {d: path, fill: "none", stroke: `var(${s.color})`, "stroke-width": 2, "stroke-linejoin": "round",
+                  "stroke-linecap": "round"}, svg);
+    const now = make("b", {textContent: last === undefined ? "none yet" : chart.show(last)});
+    const key = make("span", {className: "key"});
+    key.style.background = `var(${s.color})`;
+    legend.append(chart.series.length > 1 ? make("span", {}, key, `${s.label} `, now) : make("span", {}, "Now ", now));
+  }
+  svg.setAttribute("aria-label", `${chart.title}. ${chart.note}. Now: ${legend.textContent}. Arrow keys read earlier values.`);
+  card.marks = draw("g", {}, svg);
+  mark(card);
+}
+
+function mark(card) {
+  if (!card.marks) return;
+  card.marks.replaceChildren();
+  card.tip.hidden = hover?.card !== card;
+  const row = hover && visible()[hover.index];
+  if (!row) return;
+  const x = card.x(row.minutes);
+  draw("line", {x1: x, x2: x, y1: 10, y2: 164, stroke: "var(--muted)"}, card.marks);
+  for (const s of card.chart.series) {
+    const v = s.get(row);
+    if (Number.isFinite(v)) draw("circle", {cx: x, cy: card.y(v), r: 4, fill: `var(${s.color})`,
+                                            stroke: "var(--surface)", "stroke-width": 2}, card.marks);
+  }
+  if (hover.card !== card) return;
+  card.tip.replaceChildren(make("div", {textContent: `${row.minutes.toFixed(1)} min, ${short(row.steps)} steps`}));
+  for (const s of card.chart.series) {
+    const v = s.get(row), key = make("span", {className: "key"});
+    key.style.background = `var(${s.color})`;
+    card.tip.append(make("div", {}, key, make("b", {textContent: Number.isFinite(v) ? card.chart.show(v) : "no matches"}),
+                         ` ${s.label}`));
+  }
+  const width = card.svg.clientWidth, wide = card.tip.offsetWidth;
+  card.tip.style.left = `${x + 12 + wide > width ? Math.max(0, x - 12 - wide) : x + 12}px`;
+}
+
+function tile(name, value, more, lead) {
+  return make("div", {className: lead ? "tile lead" : "tile"}, make("div", {className: "name", textContent: name}),
+              make("div", {className: "value", textContent: value}), make("div", {className: "more", textContent: more}));
+}
+
+function render() {
+  $("content").hidden = !rows.length;
+  $("empty").hidden = !!rows.length;
+  if (!rows.length) return;
+  const now = rows[rows.length - 1], left = now.planned - now.minutes;
+  const fight = [...rows].reverse().find(r => r.bot)?.bot;
+  $("tiles").replaceChildren(
+    tile("Wins against the bot", fight ? percent(fight.won) : "None yet",
+         fight ? `last ${whole(fight.matches)} matches` : "no matches finished", true),
+    tile("Time trained", clock(now.minutes), Number.isFinite(left) ? (left > .7 ? `about ${clock(left)} left` : "done") : ""),
+    tile("Steps trained", short(now.steps), `${whole(now.steps / 30 / 3600)} hours of play`),
+    tile("Training speed", short(now.steps_per_second), "steps per second"),
+    tile("Difficulty", percent(now.skill), now.skill < 1 ? "rising with its aim" : "all the way up"));
+  cards.forEach(plot);
+  const columns = [["Minutes", r => r.minutes.toFixed(1)], ["Steps", r => short(r.steps)],
+    ...CHARTS.slice(0, 7).flatMap(c => c.series.map(s => [
+      c.series.length > 1 ? `${c.title}: ${s.label.split(",")[0].toLowerCase()}` : c.title,
+      r => Number.isFinite(s.get(r)) ? c.show(s.get(r)) : ""]))];
+  $("table").replaceChildren(
+    make("tr", {}, ...columns.map(([name]) => make("th", {textContent: name}))),
+    ...visible().slice(-120).reverse().map(r => make("tr", {}, ...columns.map(([, get]) => make("td", {textContent: get(r)})))));
+}
+
+const get = async path => {
+  const answer = await fetch(path);
+  if (!answer.ok) throw new Error(answer.status);
+  return answer.json();
+};
+
+let turn = 0;
+async function refresh() {
+  const mine = ++turn;
+  try {
+    const list = await get("runs");
+    if (mine !== turn) return;
+    if (!list.some(r => r.name === run)) { run = list[0]?.name ?? null; rows = []; }
+    const names = list.map(r => r.name);
+    if ([...$("run").options].map(o => o.value).join("\n") !== names.join("\n"))
+      $("run").replaceChildren(...names.map(name => make("option", {value: name, textContent: name})));
+    $("run").value = run;
+    if (run) {
+      const news = await get(`log?run=${encodeURIComponent(run)}&after=${rows.length}`);
+      if (mine !== turn) return;
+      rows = rows.concat(news);
+      const {live, age} = list.find(r => r.name === run), last = rows[rows.length - 1];
+      const over = last && last.planned - last.minutes < .7;
+      $("status").className = live && !over ? "live" : "";
+      $("status").textContent = live && !over ? `Training now, updated ${age} s ago`
+        : `${over ? "Finished" : "Stopped"} ${age < 90 ? "just now" : clock(age / 60) + " ago"}`;
+      if (news.length || !cards[0].marks) { hover = null; render(); }
+    } else {
+      $("status").textContent = "Waiting";
+      render();
+    }
+  } catch {
+    $("status").className = "";
+    $("status").textContent = "Cannot reach the training computer; trying again";
+  }
+}
+
+$("run").addEventListener("change", event => { run = event.target.value; rows = []; hover = null; refresh(); });
+$("range").addEventListener("change", () => { hover = null; render(); });
+let size = 0;
+new ResizeObserver(() => {
+  if ($("grid").clientWidth !== size) { size = $("grid").clientWidth; if (rows.length) cards.forEach(plot); }
+}).observe($("grid"));
+refresh();
+setInterval(refresh, 10000);
+</script>
+</html>
