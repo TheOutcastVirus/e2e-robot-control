@@ -25,6 +25,9 @@ ROS is not needed.
 | `src/e2e_control/duel.py` | The 1v1 environment, one match at a time on the CPU. The reference |
 | `src/e2e_control/duel_gpu.py` | The same 1v1, thousands of matches at once on the GPU. For training |
 | `src/e2e_control/camera_gpu.py` | Its camera |
+| `src/e2e_control/teacher.py` | The teacher: a player told where the opponent is, and its training |
+| `src/e2e_control/watch.py` | Films matches a player plays |
+| `src/e2e_control/dashboard.py` | A live web page of training |
 | `tests/` | Tests, including the GPU version against the CPU one |
 | `external/tr-autonomy/` | The team repo, pinned to one commit |
 
@@ -95,6 +98,47 @@ Steps a second on an RTX 4090:
 
 Each environment uses one CPU core. On an i9-12900K, 16 in parallel give about 1,800
 steps a second with the camera at 480 x 300, and 2,800 without it.
+
+## The teacher
+
+The teacher plays the 1v1 from `state` and `privileged`, without the camera. Learning to
+fight is much faster that way. It cannot run on the robot; the camera model will learn by
+copying it.
+
+```bash
+uv run python -m e2e_control.teacher train NAME --hours 1.5
+```
+
+It learns by playing 4,096 matches at once (PPO). It starts mostly against opponents that
+stand still, and moves on to the mover and the bot as its damage goes up. On top of the
+environment's reward, it is paid a little for a good shot while it cannot hit yet, and
+later charged for wasted balls, for crowding the opponent (it would ram it otherwise) and
+for jerky commands. `Settings` has the numbers.
+
+`runs/NAME/` gets `log.jsonl` every 20 seconds and the checkpoint `latest.pt` every 5
+minutes. `--start runs/NAME/latest.pt` goes on from one. To score a checkpoint against
+each opponent, or film it (needs ffmpeg):
+
+```bash
+uv run python -m e2e_control.teacher evaluate runs/NAME/latest.pt
+```
+
+```bash
+uv run python -m e2e_control.watch runs/NAME/latest.pt match.mp4 --opponent bot
+```
+
+To see training live, on this machine at <http://127.0.0.1:8797> and over the tailnet:
+
+```bash
+uv run python -m e2e_control.dashboard
+```
+
+```bash
+tailscale serve --bg --https=8446 http://127.0.0.1:8797
+```
+
+The page is read only and serves nothing but the logs' numbers. `tailscale serve
+--https=8446 off` stops sharing it.
 
 ## Changing the simulator
 
