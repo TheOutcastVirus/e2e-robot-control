@@ -36,7 +36,7 @@ submodule, so there is no second copy to keep up to date.
 ```python
 from e2e_control.duel import DuelEnv
 
-env = DuelEnv(opponent="bot")  # or "still"
+env = DuelEnv(opponent="bot")  # or "still" or "mover"
 obs, info = env.reset(seed=0)
 obs, reward, over, truncated, info = env.step(env.action_space.sample())
 ```
@@ -51,6 +51,8 @@ simulated second.
   model meant for the robot.
 - **Actions**, each from -1 to 1: drive forward and left, spin the chassis, turn the
   turret in yaw and pitch, and fire (`ACTIONS`, `SCALE`).
+- **Opponents:** `still` does nothing; `mover` drives, strafes and spins at random with
+  its turret on the player but never fires; `bot` is the arcade's, which does.
 - **Reward:** the share of the opponent's HP taken, less the share lost, and 1 for
   winning or -1 for losing.
 
@@ -71,6 +73,8 @@ code. From the same state, a step scores exactly as on the CPU. A change to any 
 parts of the simulator has to be copied into `duel_gpu.py` or `camera_gpu.py`;
 `tests/test_duel_gpu.py` fails until it is.
 
+- `opponent` can also be a mix, as the odds of each: `{"still": 1, "bot": 2}`.
+  `set_opponent` changes it for matches that start from then on.
 - A match that ends starts again by itself: its `reward`, `over` and `info` belong to the
   old match, its `obs` to the new one.
 - Very rarely (about once in 3 million steps) the physics of a match breaks down. It
