@@ -18,11 +18,13 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from . import RUNS
 from .duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE
 
 INPUTS = len(STATE) + len(PRIVILEGED)
-RUNS = Path(__file__).parents[2] / "runs"
-_AIM, _CLEAR = (len(STATE) + PRIVILEGED.index(name) for name in ("aim_error", "clear_shot"))
+_AIM, _CLEAR, _AHEAD, _LEFT = (len(STATE) + PRIVILEGED.index(name) for name in (
+    "aim_error", "clear_shot", "enemy_forward", "enemy_left"))
+_LAST = [STATE.index(f"last_{name}") for name in ACTIONS[:-1]]
 
 
 @dataclass
@@ -43,10 +45,14 @@ class Settings:
     last: tuple = (.1, .3, .6)
     # Rewards on top of the environment's. `guide` pays a little for every step
     # with a good shot, and fades out as it learns: hits alone are too rare to
-    # start from. `shot` is the price of a ball, in hits; it comes in as the
-    # guide goes, so that it cannot learn never to fire.
+    # start from. The rest are costs that come in as the guide goes, so that they
+    # cannot teach it to do nothing: `shot` for each ball, in hits; `crowd` for
+    # each step close to the opponent, or it learns to ram it and shoot from
+    # there; and `jerk` for changing its commands.
     guide: float = 1.
     shot: float = .1
+    crowd: float = .004
+    jerk: float = .001
 
 
 def network(inputs, outputs, gain, hidden=(512, 256, 128)):
@@ -136,11 +142,17 @@ def promise(x):
     return .0005 * (1 - aim / math.pi) + .0003 * clear + .0007 * clear * torch.exp(-aim / .05)
 
 
+def crowding(x):
+    """0 with the robots' centres 1.5 m apart or more, 1 within 1 m. They are .6 m wide."""
+    return ((1.5 - 5 * torch.hypot(x[..., _AHEAD], x[..., _LEFT])) / .5).clamp(0, 1)
+
+
 class Trainer:
     def __init__(self, env, teacher, settings):
         self.env, self.teacher, self.settings = env, teacher, settings
         self.optimizer = torch.optim.Adam(teacher.parameters(), settings.learning_rate, eps=1e-5)
-        self.steps, self.skill = 0, 0.  # skill: 0 to 1, for how far to the last mix of opponents
+        self.steps, self.minutes = 0, 0.
+        self.skill = 0.  # 0 to 1, for how far to the last mix of opponents
         self.mix()
         self.x = inputs(env.reset())
         env.stagger()
@@ -164,8 +176,9 @@ class Trainer:
             self.shots = info["shots"] * ~done
             self._tally(done, info, opponent)
             hit = self.env.cfg.game_damage / self.env.cfg.robot_hp
-            reward = reward - self.skill * s.shot * hit * fired
-            reward += (1 - self.skill) * s.guide * promise(self.x) * ~done
+            change = (action[:, :-1].clamp(-1, 1) - x[:, _LAST]).square().sum(-1)
+            cost = s.shot * hit * fired + s.crowd * crowding(self.x) * ~done + s.jerk * change
+            reward = reward - self.skill * cost + (1 - self.skill) * s.guide * promise(self.x) * ~done
             keep.append((x, opponent, action, log_prob, mean, fire, reward, done))
         self.steps += s.rollout * self.env.worlds
         return [torch.stack(each) for each in zip(*keep)]
@@ -214,9 +227,11 @@ class Trainer:
                 losses += torch.stack([actor, critic, entropy]).detach()
                 count += 1
         teacher.learn_scale(x)
+        clear = x[..., _CLEAR]
         explained = 1 - (target - values[:-1]).var() / (target.var() + 1e-8)
         return dict(zip(("actor", "critic", "entropy"), (losses / count).tolist()), explained=explained.item(),
-                    aim_error=x[..., _AIM].mean().item(), clear=x[..., _CLEAR].mean().item(),
+                    aim_error=((x[..., _AIM] * clear).sum() / clear.sum().clamp(min=1)).item(),  # with a clear shot
+                    clear=clear.mean().item(), crowding=crowding(x).mean().item(),
                     rate=self.optimizer.param_groups[0]["lr"], std=teacher.log_std.exp().tolist())
 
     def report(self):
@@ -255,7 +270,7 @@ def summary(tally, damage):
 def save(path, trainer):
     partial = path.with_suffix(".partial")
     torch.save({"teacher": trainer.teacher.state_dict(), "optimizer": trainer.optimizer.state_dict(),
-                "steps": trainer.steps, "skill": trainer.skill, "settings": asdict(trainer.settings),
+                "steps": trainer.steps, "minutes": trainer.minutes, "skill": trainer.skill, "settings": asdict(trainer.settings),
                 "inputs": STATE + PRIVILEGED, "actions": ACTIONS}, partial)
     partial.replace(path)
 
@@ -281,21 +296,22 @@ def train(name, hours, start=None, seed=0, **changes):
     trainer = Trainer(env, teacher, settings)
     if kept:
         trainer.optimizer.load_state_dict(kept["optimizer"])
-        trainer.steps, trainer.skill = kept["steps"], kept["skill"]
+        trainer.steps, trainer.minutes, trainer.skill = kept["steps"], kept["minutes"], kept["skill"]
         trainer.mix()
         trainer.x = inputs(env.reset())
         env.stagger()
     else:
         teacher.learn_scale(trainer.collect()[0])
     begun = saved = reported = time.time()
-    steps = trainer.steps
+    steps, before = trainer.steps, trainer.minutes
     with open(folder / "log.jsonl", "a") as log:
         while time.time() - begun < hours * 3600:
             news = trainer.update(trainer.collect())
             now = time.time()
+            trainer.minutes = before + (now - begun) / 60
             if now - reported > 20:
                 news.update(trainer.report(), steps=trainer.steps, skill=round(trainer.skill, 3),
-                            minutes=round((now - begun) / 60, 2),
+                            minutes=round(trainer.minutes, 2), planned=round(before + hours * 60, 2),
                             steps_per_second=round((trainer.steps - steps) / (now - reported)))
                 reported, steps = now, trainer.steps
                 log.write(json.dumps(news) + "\n")

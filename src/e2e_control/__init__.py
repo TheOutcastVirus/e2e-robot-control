@@ -1,5 +1,8 @@
 import os
 import sys
+from pathlib import Path
+
+RUNS = Path(__file__).parents[2] / "runs"  # training logs and checkpoints; not in git
 
 # Training renders off screen. MuJoCo picks its renderer when it is first
 # imported, so this has to come before anything imports it.
