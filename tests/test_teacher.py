@@ -5,7 +5,8 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from e2e_control.duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE
-from e2e_control.teacher import (INPUTS, Settings, Teacher, Trainer, advantages, divergence, load, save, summary)
+from e2e_control.teacher import (INPUTS, Rivals, Settings, Teacher, Trainer, advantages, divergence, inputs, load,
+                                 save, summary)
 
 
 class Target:
@@ -33,7 +34,8 @@ class Target:
         reward = -(action[:, 3] - .4 * self.x[:, 5]) ** 2 + .3 * action[:, 5] * self.x[:, 7].sign()
         self.reset()
         zeros = torch.zeros(self.worlds)
-        info = dict.fromkeys(("damage_dealt", "damage_taken", "hp", "enemy_hp", "shots", "seconds", "won", "broken"), zeros)
+        info = dict.fromkeys(("damage_dealt", "damage_taken", "hp", "enemy_hp", "shots", "seconds", "won", "broken"),
+                             zeros)
         return self._obs(), reward, torch.ones(self.worlds, dtype=bool), info
 
 
@@ -47,9 +49,8 @@ def test_it_learns_what_pays():
     teacher.learn_scale(trainer.collect()[0])
     for _ in range(40):
         trainer.update(trainer.collect())
-    env.reset()
-    action = teacher(env.x)
-    assert (action[:, 3] - .4 * env.x[:, 5]).abs().mean() < .06  # .2 if it did nothing
+    action = teacher(inputs(env.reset()))
+    assert (action[:, 3] - .4 * env.x[:, 5]).abs().mean() < .05  # .2 if it did nothing
     sure = env.x[:, 7].abs() > .2
     assert ((action[:, 5] > 0) == (env.x[:, 7] > 0))[sure].float().mean() > .95
     assert trainer.steps == 41 * 24 * 256
@@ -71,7 +72,8 @@ def test_the_probabilities_agree_with_torchs():
     torch.testing.assert_close(teacher.entropy(fire), normal.entropy().sum(-1) + coin.entropy())
     other = torch.distributions.Normal(mean + .1, torch.full((5,), .4)), torch.distributions.Bernoulli(logits=fire - .5)
     kl = torch.distributions.kl_divergence
-    torch.testing.assert_close(divergence(mean, teacher.log_std.exp(), fire, mean + .1, torch.full((5,), .4), fire - .5),
+    std = torch.full((5,), .4)
+    torch.testing.assert_close(divergence(mean, teacher.log_std.exp(), fire, mean + .1, std, fire - .5),
                                kl(normal, other[0]).sum(-1) + kl(coin, other[1]))
 
 
@@ -97,8 +99,68 @@ def test_a_checkpoint_brings_back_the_same_teacher(tmp_path):
         load(tmp_path / "b.pt", "cpu")
 
 
+def test_an_older_checkpoint_makes_room_for_new_opponents(tmp_path):
+    trainer = Trainer(Target(), Teacher(), Settings())
+    trainer.update(trainer.collect())
+    save(tmp_path / "a.pt", trainer)
+    kept = torch.load(tmp_path / "a.pt", weights_only=True)
+    old = trainer.teacher.critic[0].weight.shape
+    for values in (kept["teacher"], *kept["optimizer"]["state"].values()):
+        for name, value in values.items():
+            if value.shape == old:
+                values[name] = value[:, :-1].clone()
+    torch.save(kept, tmp_path / "a.pt")
+    again, kept = load(tmp_path / "a.pt", "cpu")
+    x, bot = torch.randn(8, INPUTS), torch.full((8,), OPPONENTS.index("bot"))
+    torch.testing.assert_close(again.values(x, bot), trainer.teacher.values(x, bot))
+    Trainer(Target(), again, Settings()).optimizer.load_state_dict(kept["optimizer"])
+    assert kept["optimizer"]["state"][1 + 8]["exp_avg"].shape == old
+
+
+def test_rivals_are_past_copies_and_the_hard_ones_play_more():
+    torch.manual_seed(0)
+    teacher, x = Teacher(), torch.randn(16, INPUTS)
+    rivals = Rivals(teacher, 16, seats=4, keep=3)
+    first = teacher(x)
+    torch.testing.assert_close(rivals.act(x), first)
+    with torch.no_grad():
+        teacher.actor[-1].bias += .5
+    # Only the first seat follows the teacher; the second stays as it began.
+    torch.testing.assert_close(rivals.act(x)[:4], teacher(x)[:4])
+    torch.testing.assert_close(rivals.act(x)[4:8], first[4:8])
+    assert not torch.allclose(teacher(x)[4:8], first[4:8])
+    # Results count for whoever sat there, from matches they played whole.
+    ones, zeros = torch.ones(16), torch.zeros(16)
+    info = {"won": (rivals.seat == 1).float(), "hp": zeros, "enemy_hp": (rivals.seat > 1).float()}
+    every = torch.ones(16, dtype=bool)
+    rivals.count(every, every, info)
+    assert not rivals.results.any()
+    for _ in range(50):
+        rivals.count(every, every, info)
+    rivals.count(every, ~every, info)
+    assert rivals.results.tolist() == [[200, 0, 0], [200, 200, 0], [200, 0, 200], [200, 0, 200]]
+    assert rivals.report() == {"pool": 1, "hardest": .5, "first_matches": 200, "first_won": 1, "first_lost": 0}
+    rivals.add(1)
+    rivals.seated = [0, 1, 1]
+    rivals.sit()
+    scores = [member["score"] for member in rivals.members]
+    assert scores[0] > .8 and scores[1] < .2
+    # The hard one takes nearly every seat but the yardstick's, and the easy ones leave the pool.
+    seats = []
+    for _ in range(50):
+        rivals.sit()
+        seats += rivals.seated[1:]
+        assert rivals.seated[0] == 0
+    assert sum(seats) > 80
+    rivals.members[1]["score"] = .3
+    rivals.add(2)
+    rivals.members[2]["score"] = .9
+    rivals.add(3)
+    assert [member["steps"] for member in rivals.members] == [0, 1, 3]
+
+
 def test_results_are_averaged_by_opponent():
-    tally = torch.zeros(3, 8)
+    tally = torch.zeros(4, 8)
     tally[2] = torch.tensor([4., 1, 2, 300, 600, 100, 200, 0])
     out = summary(tally, 15)
     assert list(out) == [OPPONENTS[2]]

@@ -4,11 +4,12 @@ It learns by playing (PPO), from the robot's own state and the PRIVILEGED
 truth, with no camera. It cannot run on the robot; the camera model learns by
 copying it.
 
-    python -m e2e_control.teacher train NAME [--hours 2] [--start CHECKPOINT]
-    python -m e2e_control.teacher evaluate CHECKPOINT
+    python -m e2e_control.teacher train NAME [--hours 2] [--start CHECKPOINT] [--rivals]
+    python -m e2e_control.teacher evaluate CHECKPOINT [--against CHECKPOINT]
 """
 
 import argparse
+import copy
 import json
 import math
 import time
@@ -24,6 +25,7 @@ from .duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE
 INPUTS = len(STATE) + len(PRIVILEGED)
 _AIM, _CLEAR, _AHEAD, _LEFT = (len(STATE) + PRIVILEGED.index(name) for name in (
     "aim_error", "clear_shot", "enemy_forward", "enemy_left"))
+_TEAM = STATE.index("team")
 _LAST = [STATE.index(f"last_{name}") for name in ACTIONS[:-1]]
 
 
@@ -41,8 +43,14 @@ class Settings:
     learning_rate: float = 5e-4  # to begin with; it follows the KL divergence
     divergence: float = .01  # KL each update aims for
     # Opponents drawn at first, and once it takes most of the HP off one that stands still.
-    first: tuple = (.7, .2, .1)
-    last: tuple = (.1, .3, .6)
+    first: tuple = (.7, .2, .1, 0.)
+    last: tuple = (.1, .3, .6, 0.)
+    # With rivals: the mix, how many of them play at once, how many are kept,
+    # and how many updates pass before others take their seats.
+    rivals: tuple = (.05, .1, .2, .65)
+    seats: int = 8
+    keep: int = 24
+    refresh: int = 100
     # Rewards on top of the environment's. `guide` pays a little for every step
     # with a good shot, and fades out as it learns: hits alone are too rare to
     # start from. The rest are costs that come in as the guide goes, so that they
@@ -80,7 +88,8 @@ class Teacher(nn.Module):
             self.register_buffer(name, value)
 
     def normal(self, x):
-        return ((x - self.mean) / (self.var + 1e-6).sqrt()).clamp(-10, 10)
+        # The floor keeps an input that hardly ever changes from drowning the rest when it does.
+        return ((x - self.mean) / (self.var + 1e-6).clamp(min=1e-4).sqrt()).clamp(-10, 10)
 
     def learn_scale(self, x):
         """Count `x` into the running mean and variance of the inputs."""
@@ -123,7 +132,10 @@ class Teacher(nn.Module):
 
 
 def inputs(obs):
-    return torch.cat([obs["state"], obs["privileged"]], -1)
+    """What a teacher sees. It plays either side the same, so its colour is left out."""
+    x = torch.cat([obs["state"], obs["privileged"]], -1)
+    x[..., _TEAM] = 1
+    return x
 
 
 def advantages(rewards, values, dones, discount, trace):
@@ -147,21 +159,90 @@ def crowding(x):
     return ((1.5 - 5 * torch.hypot(x[..., _AHEAD], x[..., _LEFT])) / .5).clamp(0, 1)
 
 
+class Rivals:
+    """Copies of the teacher for it to fight. An equal share of the matches
+    belongs to each seat. The teacher as it is now always sits in the first,
+    and the one that training began with in the second, to measure progress by.
+    Past copies take the others, those it beats least more often."""
+
+    def __init__(self, teacher, worlds, seats, keep, members=()):
+        if seats < 2 or worlds % seats:
+            raise ValueError("matches must divide evenly between at least 2 seats")
+        self.teacher, self.keep, self.members = teacher, keep, list(members)
+        self.players = [copy.deepcopy(teacher).requires_grad_(False) for _ in range(seats - 1)]
+        device = teacher.log_std.device
+        self.seat = torch.arange(worlds, device=device) * seats // worlds
+        self.seated = [0] * (seats - 1)
+        self.whole = torch.zeros(worlds, dtype=bool, device=device)  # matches played by one rival from the start
+        self.results = torch.zeros(seats, 3, device=device)  # matches, won and lost since they sat down
+        self.begun = torch.zeros(3, device=device)  # the same of the second seat's, since the last report
+        if not self.members:
+            self.add(0)
+        self.sit()
+
+    def add(self, steps):
+        """Keep a copy of the teacher as it is, in place of the easiest one if there are too many."""
+        weights = {name: value.clone() for name, value in self.teacher.state_dict().items()
+                   if not name.startswith("critic")}
+        self.members.append({"weights": weights, "score": .5, "steps": steps})
+        if len(self.members) > self.keep:
+            easiest = max(range(1, self.keep), key=lambda k: self.members[k]["score"])
+            del self.members[easiest]
+
+    def sit(self):
+        """Count what the seated scored, and seat others."""
+        for k, (matches, won, lost) in zip(self.seated, self.results[1:].tolist()):
+            member, trust = self.members[k], matches / (matches + 100)
+            member["score"] += trust * ((won + .5 * (matches - won - lost)) / max(matches, 1) - member["score"])
+        odds = torch.tensor([(1 - member["score"]) ** 2 + .02 for member in self.members])
+        self.seated = [0] + torch.multinomial(odds, len(self.players) - 1, replacement=True).tolist()
+        for player, k in zip(self.players, self.seated):
+            player.load_state_dict(self.members[k]["weights"], strict=False)
+        self.results.zero_()
+        self.whole.zero_()
+
+    def act(self, x):
+        players = [self.teacher, *self.players]
+        return torch.cat([player(part) for player, part in zip(players, x.chunk(len(players)))])
+
+    def count(self, done, rival, info):
+        """Matches that ended, by whether they were against a rival."""
+        result = torch.stack([torch.ones_like(info["won"]), info["won"], (info["hp"] < info["enemy_hp"]).float()], -1)
+        result = result * (done & rival & self.whole)[:, None]
+        self.results.index_add_(0, self.seat, result)
+        self.begun += result[self.seat == 1].sum(0)
+        self.whole |= done
+
+    def report(self):
+        matches, won, lost = self.begun.tolist()
+        self.begun.zero_()
+        out = {"pool": len(self.members), "hardest": round(min(m["score"] for m in self.members), 3)}
+        if matches:
+            out.update(first_matches=int(matches), first_won=round(won / matches, 4),
+                       first_lost=round(lost / matches, 4))
+        return out
+
+
 class Trainer:
-    def __init__(self, env, teacher, settings):
-        self.env, self.teacher, self.settings = env, teacher, settings
+    def __init__(self, env, teacher, settings, rivals=None):
+        self.env, self.teacher, self.settings, self.rivals = env, teacher, settings, rivals
+        self.updates = 0
         self.optimizer = torch.optim.Adam(teacher.parameters(), settings.learning_rate, eps=1e-5)
         self.steps, self.minutes = 0, 0.
         self.skill = 0.  # 0 to 1, for how far to the last mix of opponents
-        self.mix()
-        self.x = inputs(env.reset())
-        env.stagger()
+        self.start()
         self.shots = torch.zeros(env.worlds, device=self.x.device)
         self.played = torch.zeros(len(OPPONENTS), len(TALLY), device=self.x.device)  # since the last report
         self.sums = torch.zeros(env.worlds, 2, device=self.x.device)  # dealt and taken, this match
 
+    def start(self):
+        self.mix()
+        obs = self.env.reset()
+        self.env.stagger()
+        self.x, self.theirs = inputs(obs), inputs(obs["rival"]) if self.rivals else None
+
     def mix(self):
-        first, last = self.settings.first, self.settings.last
+        first, last = self.settings.first, self.settings.rivals if self.rivals else self.settings.last
         self.env.set_opponent({name: a + self.skill * (b - a) for name, a, b in zip(OPPONENTS, first, last)})
 
     @torch.no_grad()
@@ -170,7 +251,12 @@ class Trainer:
         for _ in range(s.rollout):
             x, opponent = self.x, self.env.opponent.clone()
             action, log_prob, mean, fire = self.teacher.sample(x)
-            obs, reward, done, info = self.env.step(action.clamp(-1, 1))
+            if self.rivals:
+                obs, reward, done, info = self.env.step(action.clamp(-1, 1), self.rivals.act(self.theirs))
+                self.rivals.count(done, opponent == OPPONENTS.index("rival"), info)
+                self.theirs = inputs(obs["rival"])
+            else:
+                obs, reward, done, info = self.env.step(action.clamp(-1, 1))
             self.x = inputs(obs)
             fired = info["shots"] - self.shots
             self.shots = info["shots"] * ~done
@@ -227,6 +313,10 @@ class Trainer:
                 losses += torch.stack([actor, critic, entropy]).detach()
                 count += 1
         teacher.learn_scale(x)
+        self.updates += 1
+        if self.rivals and self.updates % s.refresh == 0:
+            self.rivals.add(self.steps)
+            self.rivals.sit()
         clear = x[..., _CLEAR]
         explained = 1 - (target - values[:-1]).var() / (target.var() + 1e-8)
         return dict(zip(("actor", "critic", "entropy"), (losses / count).tolist()), explained=explained.item(),
@@ -242,6 +332,8 @@ class Trainer:
             self.skill = min(1., max(self.skill, still["dealt"] / self.env.cfg.robot_hp / .8))
             self.mix()
         self.played.zero_()
+        if self.rivals:
+            out["rivals"] = self.rivals.report()
         return out
 
 
@@ -270,7 +362,8 @@ def summary(tally, damage):
 def save(path, trainer):
     partial = path.with_suffix(".partial")
     torch.save({"teacher": trainer.teacher.state_dict(), "optimizer": trainer.optimizer.state_dict(),
-                "steps": trainer.steps, "minutes": trainer.minutes, "skill": trainer.skill, "settings": asdict(trainer.settings),
+                "steps": trainer.steps, "minutes": trainer.minutes, "skill": trainer.skill,
+                "settings": asdict(trainer.settings), "rivals": trainer.rivals.members if trainer.rivals else [],
                 "inputs": STATE + PRIVILEGED, "actions": ACTIONS}, partial)
     partial.replace(path)
 
@@ -281,25 +374,40 @@ def load(path, device="cuda:0"):
     if tuple(kept["inputs"]) != STATE + PRIVILEGED or tuple(kept["actions"]) != ACTIONS:
         raise ValueError(f"{path} was trained on other observations or actions")
     teacher = Teacher().to(device)
+    _widen(kept, teacher.critic[0].weight.shape)
     teacher.load_state_dict(kept["teacher"])
     return teacher, kept
 
 
-def train(name, hours, start=None, seed=0, **changes):
+def _widen(kept, shape):
+    """Make room in an older checkpoint's critic for opponents added since."""
+    old = kept["teacher"]["critic.0.weight"].shape
+    if old == shape:
+        return
+    for values in (kept["teacher"], *kept["optimizer"]["state"].values()):
+        for name, value in values.items():
+            if value.shape == old:
+                values[name] = nn.functional.pad(value, (0, shape[1] - old[1]))
+
+
+def train(name, hours, start=None, seed=0, rivals=False, **changes):
     from .duel_gpu import DuelBatch
     folder = RUNS / name
-    folder.mkdir(parents=True, exist_ok=start is not None and Path(start).parent.resolve() == folder.resolve())
+    again = start is not None and Path(start).parent.resolve() == folder.resolve()
+    folder.mkdir(parents=True, exist_ok=again)
     torch.manual_seed(seed)
     settings = Settings(**changes)
-    env = DuelBatch(settings.worlds, "still", privileged=True, seed=seed)
+    env = DuelBatch(settings.worlds, "still", privileged=True, rival=rivals, seed=seed)
     teacher, kept = load(start) if start else (Teacher().to(env.device), None)
-    trainer = Trainer(env, teacher, settings)
+    pool = None
+    if rivals:
+        members = kept.get("rivals", []) if again else []
+        pool = Rivals(teacher, settings.worlds, settings.seats, settings.keep, members)
+    trainer = Trainer(env, teacher, settings, pool)
     if kept:
         trainer.optimizer.load_state_dict(kept["optimizer"])
-        trainer.steps, trainer.minutes, trainer.skill = kept["steps"], kept["minutes"], kept["skill"]
-        trainer.mix()
-        trainer.x = inputs(env.reset())
-        env.stagger()
+        trainer.steps, trainer.minutes, trainer.skill = kept["steps"], kept["minutes"] if again else 0., kept["skill"]
+        trainer.start()
     else:
         teacher.learn_scale(trainer.collect()[0])
     begun = saved = reported = time.time()
@@ -329,25 +437,29 @@ def describe(news):
     for name in OPPONENTS:
         if name in news:
             r = news[name]
-            parts.append(f"{name} won {r['won']:.0%} lost {r['lost']:.0%} dealt {r['dealt']:.0f} taken {r['taken']:.0f} "
-                         f"hits {r['hit_rate']:.0%}")
+            parts.append(f"{name} won {r['won']:.0%} lost {r['lost']:.0%} dealt {r['dealt']:.0f} "
+                         f"taken {r['taken']:.0f} hits {r['hit_rate']:.0%}")
+    pool = news.get("rivals", {})
+    if "first_won" in pool:
+        parts.append(f"against its first version won {pool['first_won']:.0%} lost {pool['first_lost']:.0%}, "
+                     f"hardest of {pool['pool']} {pool['hardest']:.0%}")
     return " | ".join(parts)
 
 
 @torch.no_grad()
-def evaluate(player, matches=256, seed=1, device="cuda:0", **config):
+def evaluate(player, matches=256, seed=1, rival=None, device="cuda:0", **config):
     """Full matches against each opponent, from the same starts for the same
-    seed. player: inputs (matches x INPUTS) to actions."""
+    seed. player, and rival to play one too: inputs (matches x INPUTS) to actions."""
     from .duel_gpu import DuelBatch
-    worlds = matches * len(OPPONENTS)
-    env = DuelBatch(worlds, dict.fromkeys(OPPONENTS, 1), privileged=True, seed=seed, device=device, **config)
-    env.fight.opponent.assign(torch.arange(len(OPPONENTS)).repeat_interleave(matches).int().numpy())
-    x, kind = inputs(env._observation()), env.opponent.clone()
+    kinds = len(OPPONENTS) if rival else len(OPPONENTS) - 1
+    worlds = matches * kinds
+    env = DuelBatch(worlds, privileged=True, rival=rival is not None, seed=seed, device=device, **config)
+    env.fight.opponent.assign(torch.arange(kinds).repeat_interleave(matches).int().numpy())
+    obs, kind = env._observation(), env.opponent.clone()
     tally = torch.zeros(len(OPPONENTS), len(TALLY), device=device)
     sums, on = torch.zeros(worlds, 2, device=device), torch.ones(worlds, dtype=bool, device=device)
     while on.any():
-        obs, _, done, info = env.step(player(x))
-        x = inputs(obs)
+        obs, _, done, info = env.step(player(inputs(obs)), rival(inputs(obs["rival"])) if rival else None)
         sums += torch.stack([info["damage_dealt"], info["damage_taken"]], -1) * on[:, None]
         row = torch.stack([torch.ones_like(info["won"]), info["won"], (info["hp"] < info["enemy_hp"]).float(),
                            *sums.unbind(-1), info["shots"], info["seconds"], info["broken"]], -1)
@@ -363,15 +475,18 @@ def main():
     training.add_argument("name", help="the run's folder under runs/")
     training.add_argument("--hours", type=float, default=2.)
     training.add_argument("--start", help="a checkpoint to go on from")
+    training.add_argument("--rivals", action="store_true", help="fight copies of itself too")
     training.add_argument("--seed", type=int, default=0)
     scoring = commands.add_parser("evaluate")
     scoring.add_argument("checkpoint")
+    scoring.add_argument("--against", help="another checkpoint, to play as a fourth opponent")
     scoring.add_argument("--matches", type=int, default=256, help="against each opponent")
     args = parser.parse_args()
     if args.command == "train":
-        train(args.name, args.hours, args.start, args.seed)
+        train(args.name, args.hours, args.start, args.seed, args.rivals)
     else:
-        for name, result in evaluate(load(args.checkpoint)[0], args.matches).items():
+        rival = load(args.against)[0] if args.against else None
+        for name, result in evaluate(load(args.checkpoint)[0], args.matches, rival=rival).items():
             print(f"{name:6}", "  ".join(f"{key} {value:g}" for key, value in result.items()))
 
 

@@ -1,7 +1,7 @@
 """Films matches a player plays: the field from above, and what is in front of
 its turret, in ordinary light rather than the camera's short exposure.
 
-    python -m e2e_control.watch CHECKPOINT match.mp4 [--opponent bot] [--matches 1]
+    python -m e2e_control.watch CHECKPOINT match.mp4 [--opponent bot | --against CHECKPOINT] [--matches 1]
 
 Needs ffmpeg.
 """
@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from .duel import ACTION_HZ, OPPONENTS, DuelEnv
-from .teacher import load
+from .teacher import inputs, load
 
 HEIGHT = 540
 ABOVE, FRONT = (420, HEIGHT), (864, HEIGHT)
@@ -59,16 +59,24 @@ class Film:
         self.front.close()
 
 
-@torch.no_grad()
+def acting(player):
+    """A teacher as a function from one observation, in numpy, to an action."""
+    @torch.no_grad()
+    def act(obs):
+        return player(inputs({name: torch.as_tensor(obs[name])[None] for name in ("state", "privileged")}))[0].numpy()
+    return act
+
+
 def film(player, path, opponent="bot", matches=1, seed=0, seconds=60):
+    """player: a teacher. opponent: another, or one of OPPONENTS."""
+    act, opponent = acting(player), acting(opponent) if callable(opponent) else opponent
     env = DuelEnv(opponent, image_size=None, privileged=True, seconds=seconds)
     out, results = Film(env, path), []
     for match in range(matches):
         obs, info = env.reset(seed=seed + match)
         over = False
         while not over:
-            x = torch.as_tensor(np.concatenate([obs["state"], obs["privileged"]]))[None]
-            obs, _, over, _, info = env.step(player(x)[0].numpy())
+            obs, _, over, _, info = env.step(act(obs))
             out.add(f"match {match + 1} of {matches}")
         results.append(info)
     out.close()
@@ -79,12 +87,15 @@ def main():
     parser = argparse.ArgumentParser(prog="python -m e2e_control.watch")
     parser.add_argument("checkpoint")
     parser.add_argument("film")
-    parser.add_argument("--opponent", choices=OPPONENTS, default="bot")
+    parser.add_argument("--opponent", choices=OPPONENTS[:-1], default="bot")
+    parser.add_argument("--against", help="another checkpoint, to play instead")
     parser.add_argument("--matches", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
-    for info in film(load(args.checkpoint, "cpu")[0], args.film, args.opponent, args.matches, args.seed):
-        print(f"{'won' if info['won'] else 'did not win'} in {info['seconds']:.0f} s, HP {info['hp']} to {info['enemy_hp']}")
+    opponent = load(args.against, "cpu")[0] if args.against else args.opponent
+    for info in film(load(args.checkpoint, "cpu")[0], args.film, opponent, args.matches, args.seed):
+        print("won" if info["won"] else "did not win",
+              f"in {info['seconds']:.0f} s, HP {info['hp']} to {info['enemy_hp']}")
 
 
 if __name__ == "__main__":
