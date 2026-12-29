@@ -59,9 +59,15 @@ SPAWN_GAP = 1.5  # least distance between them, m
 # turret on the player, and never fires. "bot" is the arcade's, which does.
 # "rival" is another player, with the same view of the match and the same controls.
 OPPONENTS = ("still", "mover", "bot", "rival")
-# The mover heads for a random place at a share of full speed, spinning or
-# not, and picks again after a while.
+# How a mover gets about, for a whole match, and the player too when something
+# else drives it. "parked" stays put. "cruising" heads for a random place at a
+# share of full speed, and picks again after a while. "spinning" turns on the
+# spot, at one rate throughout; "whirling" does both. "restless" cruises, and
+# at each pick also spins at a new rate, or not.
+MANNERS = ("parked", "cruising", "spinning", "whirling", "restless")
+CRUISES, WHIRLS = ("cruising", "whirling", "restless"), ("spinning", "whirling")
 MOVER_SPEED, MOVER_SECONDS, MOVER_SPINS = (.3, 1.), (.4, 2.), .6
+STEADY_SPIN = .4, 1.  # of a steady spin, as a share of full speed, either way
 CLEAR = .04  # a ray that gets this close to a plate has reached it, m
 
 
@@ -69,7 +75,9 @@ class Duel(Match):
     """The match, with a choice of opponent from OPPONENTS."""
 
     opponent = "bot"
-    motion = 0., 0., 0., 0.  # the mover's velocity in the world, its spin, and until when
+    # Of the player, if it is driven, and the mover: its MANNERS, its luck, the
+    # rate of its steady spin, and its velocity in the world, spin, and until when.
+    manner, drivers, steady, motion = ["restless"] * 2, None, [0., 0.], np.zeros((2, 4))
     told = None  # the rival's command, as the player's
 
     def _bot(self, i, positions, command):
@@ -80,16 +88,30 @@ class Duel(Match):
         elif self.opponent == "rival":
             command[:] = self.told
 
-    def _mover(self, i, positions, command):
-        rng = self.rng
-        if self.time >= self.motion[3]:
-            way = rng.uniform((-FIELD[0], -FIELD[1]), FIELD) - positions[i][:2]
+    def set_off(self, rng, manners):
+        """Start a match's drives. Each robot has its own luck, so that it goes
+        the same way whatever the other does."""
+        self.manner, self.drivers, self.motion = list(manners), rng.spawn(2), np.zeros((2, 4))
+        self.steady = [each.choice((-1, 1)) * each.uniform(*STEADY_SPIN) * COMMAND_LIMITS[2] for each in self.drivers]
+
+    def drive(self, i):
+        """The chassis velocity that takes robot i about in its manner."""
+        rng, manner = self.drivers[i], self.manner[i]
+        if self.time >= self.motion[i, 3]:
+            way = rng.uniform((-FIELD[0], -FIELD[1]), FIELD) - self.sim.data.xpos[self.sim.robots[i].body][:2]
             way *= rng.uniform(*MOVER_SPEED) * COMMAND_LIMITS[0] / max(np.linalg.norm(way), 1e-6)
             spin = rng.uniform(-1, 1) * COMMAND_LIMITS[2] if rng.random() < MOVER_SPINS else 0.
-            self.motion = *way, spin, self.time + rng.uniform(*MOVER_SECONDS)
-        vx, vy, spin, _ = self.motion
+            self.motion[i] = *way, spin, self.time + rng.uniform(*MOVER_SECONDS)
+        vx, vy, spin, _ = self.motion[i]
+        if manner not in CRUISES:
+            vx = vy = 0.
+        if manner != "restless":
+            spin = self.steady[i] if manner in WHIRLS else 0.
         c, s = turret_axes(self.sim.data, self.sim.robots[i])
-        command[:3] = c * vx + s * vy, c * vy - s * vx, spin
+        return c * vx + s * vy, c * vy - s * vx, spin
+
+    def _mover(self, i, positions, command):
+        command[:3] = self.drive(i)
         aim = self.panel_centre(0)
         aim[2] += self.drop(i, aim)
         self._aim(i, aim, command)
@@ -129,12 +151,16 @@ class DuelEnv(gym.Env):
     metadata = {"render_modes": []}
 
     def __init__(self, opponent="bot", image_size=(480, 300), blue=True, seconds=60,
-                 random_spawns=True, privileged=False, **config):
+                 random_spawns=True, privileged=False, manner="restless", driver=None, **config):
         """opponent: one of OPPONENTS, where a rival is given as a function from
         its own observation, {"state", "privileged"}, to its action.
         image_size: (width, height), or None to play without the camera,
         about 1.5 times as fast. privileged: also observe PRIVILEGED; never feed
-        it to a model meant for the robot. config: simulator Config fields."""
+        it to a model meant for the robot. manner: which of MANNERS the mover
+        has. driver: which of them the player's chassis has, if the player is
+        only to aim; its driving is then ignored. config: simulator Config fields."""
+        if manner not in MANNERS or driver not in (None, *MANNERS):
+            raise ValueError(f"manner and driver must be one of {', '.join(MANNERS)}")
         self.rival = opponent if callable(opponent) else None
         if not self.rival and opponent not in OPPONENTS[:-1]:
             raise ValueError(f"opponent must be one of {', '.join(OPPONENTS[:-1])}, or a function")
@@ -147,6 +173,7 @@ class DuelEnv(gym.Env):
         self.match = Duel(self.sim, self.cfg)
         self.match.opponent = "rival" if self.rival else opponent
         self.random_spawns, self.privileged = random_spawns, privileged
+        self.manner, self.driver = manner, driver
         self.renderers = Renderers(self.sim, self.cfg) if image_size else None
         self._floor = self.sim.model.geom("floor").id
         self.action_space = gym.spaces.Box(-1, 1, (len(ACTIONS),), np.float32)
@@ -169,7 +196,7 @@ class DuelEnv(gym.Env):
         match.reset()
         match.rng = self.np_random  # Match reseeds its own the same way every round
         match.spread = self.np_random.uniform(-.23, .23, len(match.teams))
-        match.motion = Duel.motion
+        match.set_off(self.np_random, (self.driver or "parked", self.manner))
         if self.random_spawns:
             self._spawn()
         self._last = np.zeros((2, len(ACTIONS)))
@@ -201,17 +228,15 @@ class DuelEnv(gym.Env):
         actions = np.clip(np.array(actions, dtype=float), -1, 1)
         match, hp = self.match, list(self.match.hp)
         for _ in range(CONTROL_HZ // ACTION_HZ):
+            if self.driver:
+                actions[0, :3] = match.drive(0) / SCALE[:3]
             commands = []
             for i, (*motion, fire) in enumerate(actions):
                 velocity = motion * SCALE
                 self._aim[i] += velocity[3:] / CONTROL_HZ
                 self._aim[i, 1] = np.clip(self._aim[i, 1], *match.pitch_limits)
-                if match.phase == 4 and fire > 0:
-                    match._fire(i)
                 commands.append(np.array([*velocity[:3], *match.aim(i, *self._aim[i])]))
-            match.told = commands[-1]
-            self.sim.step(match.commands(commands[0]))
-            match.update()
+            self._tick(commands, actions[:, -1] > 0)
         self._last[:len(actions)] = actions
         dealt, taken = hp[1] - match.hp[1], hp[0] - match.hp[0]
         reward = (dealt - taken) / self.cfg.robot_hp
@@ -219,6 +244,21 @@ class DuelEnv(gym.Env):
         if over and match.winner != "draw":
             reward += WIN_BONUS if match.winner == match.teams[0] else -WIN_BONUS
         return self._observe(), float(reward), over, False, self._info(dealt, taken)
+
+    def _tick(self, commands, fires):
+        """One control step."""
+        match = self.match
+        for i, fire in enumerate(fires):
+            if match.phase == 4 and fire:
+                match._fire(i)
+        match.told = commands[-1]
+        self.sim.step(match.commands(commands[0]))
+        match.update()
+
+    def point(self, yaw, pitch, fire):
+        """One control step of a driven player whose turret is told where to put
+        its joints, as the team's stack does, instead of how fast to turn."""
+        self._tick([np.array([*self.match.drive(0), yaw, pitch])], [fire])
 
     def close(self):
         if self.renderers:

@@ -147,12 +147,31 @@ def test_the_mover_drives_about_facing_the_player_and_never_fires():
             obs, *_ = env.step(action())
             speeds.append(math.hypot(truth(obs, "enemy_forward_speed"), truth(obs, "enemy_left_speed")))
             spins.append(abs(truth(obs, "enemy_spin")))
-        off.append(truth(obs, "enemy_aim_error"))
+        # It aims at the middle of the player, which its plates stand .3 m out from.
+        off.append(truth(obs, "enemy_aim_error") * 5 * math.hypot(truth(obs, "enemy_forward"), truth(obs, "enemy_left")))
         x, y = env.sim.data.xpos[env.sim.robots[1].body][:2]
         assert abs(x) < 4 and abs(y) < 6
     assert env.match.ammo[1] == 180
     assert .4 < np.percentile(speeds, 90) < 1.2 and np.percentile(spins, 90) > .3 and np.median(spins) < .6
-    assert max(off) < .2
+    assert max(off) < .4
+
+
+def test_a_driven_player_goes_the_same_way_however_it_aims():
+    paths = []
+    for turn in (-1, 1):
+        env = DuelEnv("mover", image_size=None, manner="cruising", driver="whirling")
+        env.reset(seed=4)
+        for step in range(60):
+            env.step(action(forward=1, turret_yaw=turn))
+        paths.append(env.sim.data.qpos[[robot.qpos[:3] for robot in env.sim.robots]].copy())
+        assert env._last[0, 0] != 1 and .4 <= abs(env._last[0, 2]) <= 1
+        # The turret can also be told where to put its joints, for one control step.
+        for _ in range(225):
+            env.point(.5, .1, False)
+        np.testing.assert_allclose(env.sim.data.qpos[env.sim.robots[0].qpos[3:]], (.5, .1), atol=.05)
+    assert (np.abs(paths[0] - paths[1]).max(axis=0) < (.05, .05, .2)).all()
+    with pytest.raises(ValueError):
+        DuelEnv("mover", image_size=None, driver="asleep")
 
 
 def test_the_truth_about_the_plate_says_where_to_aim_and_whether_a_wall_is_in_the_way(still):

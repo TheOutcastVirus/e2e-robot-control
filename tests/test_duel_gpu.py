@@ -12,8 +12,8 @@ if not torch.cuda.is_available():
 import mujoco
 import warp as wp
 
-from e2e_control.duel import ACTIONS, OPPONENTS, PRIVILEGED, SCALE, STATE, DuelEnv
-from e2e_control.duel_gpu import BALLS, DuelBatch
+from e2e_control.duel import ACTIONS, CRUISES, MANNERS, OPPONENTS, PRIVILEGED, SCALE, STATE, DuelEnv
+from e2e_control.duel_gpu import BALLS, ITSELF, DuelBatch
 from test_duel import gunner
 
 
@@ -35,6 +35,8 @@ def snapshot(env):
                                                             for r in env.sim.robots]),
             "aim": env._aim.copy(), "hp": np.array(match.hp), "ammo": np.array(match.ammo), "heat": match.heat.copy(),
             "ready": match.ready.copy(), "tick": tick, "spread": match.spread[1], "motion": np.array(match.motion),
+            "steady": np.array(match.steady),
+            "manner": [MANNERS.index(match.manner[0]) if env.driver else ITSELF, MANNERS.index(match.manner[1])],
             **ball, "ball_owner": owner, "ball_fired": fired}
 
 
@@ -51,13 +53,16 @@ def load(batch, matches):
         batch._refresh()
 
 
-@pytest.fixture(scope="module", params=["bot", "mover", "rival"])
+@pytest.fixture(scope="module", params=["bot", "mover", "rival", "driven"])
 def played(request):
-    """An opponent, and single steps out of CPU matches between it and a player
-    that drives at random, aims well and fires: (before, action, outcome, after)."""
-    told = []
-    opponent = (lambda obs: told.append(gunner(obs)) or told[-1]) if request.param == "rival" else request.param
-    env, rng, steps = DuelEnv(opponent, image_size=None, privileged=True, seconds=8), np.random.default_rng(3), []
+    """What a match is made with, and single steps out of CPU matches between
+    its opponent and a player that drives at random, or is driven, aims well and
+    fires: (before, action, outcome, after)."""
+    told, made = [], {"opponent": request.param}
+    if request.param == "driven":
+        made = {"opponent": "mover", "manner": "whirling", "driver": "restless"}
+    of = made | {"opponent": lambda obs: told.append(gunner(obs)) or told[-1]} if request.param == "rival" else made
+    env, rng, steps = DuelEnv(**of, image_size=None, privileged=True, seconds=8), np.random.default_rng(3), []
     for seed in (0, 200, 201, 202):
         env.reset(seed=seed)
         over = False
@@ -76,15 +81,15 @@ def played(request):
             action = np.array([action, told[-1] if told else 0 * action], np.float32)
             after = snapshot(env)
             after["rival"] = {"state": env._state(1), "privileged": env._privileged(1)}
-            # Each version draws the mover's next motion itself.
+            # Each version draws where to drive next itself.
             if over or (before["motion"] == after["motion"]).all():
                 steps.append((before, action, outcome, after))
-    return request.param, steps
+    return made, steps
 
 
 def test_every_step_goes_as_on_the_cpu(played):
-    opponent, played = played
-    batch = DuelBatch(len(played), opponent, privileged=True, seconds=8, rival=True)
+    made, played = played
+    batch = DuelBatch(len(played), **made, privileged=True, seconds=8, rival=True)
     load(batch, [before for before, *_ in played])
     obs, reward, done, info = batch.step(*np.array([action for _, action, *_ in played]).swapaxes(0, 1))
     outcomes, after = [outcome for *_, outcome, _ in played], [after for *_, after in played]
@@ -161,6 +166,36 @@ def test_opponents_are_drawn_by_their_odds_and_do_what_they_should():
     for wrong in ("tank", {"still": 0}, {"still": 1, "tank": 1}, {"still": 2, "bot": -1}, "rival"):
         with pytest.raises(ValueError):
             batch.set_opponent(wrong)
+
+
+def test_robots_get_about_in_the_manner_drawn_for_them():
+    batch = DuelBatch(1000, "mover", seconds=6, manner=dict.fromkeys(MANNERS, 1), driver=dict.fromkeys(MANNERS, 1))
+    drawn = torch.as_tensor(batch.fight.manner.numpy())
+    def where():
+        return wp.to_torch(batch.data.xpos)[:, batch.match.bodies, :2].cpu()
+
+    here, driven, spins = where(), torch.zeros(1000, 2), []
+    turn = [int(robot.dofs[2]) for robot in batch.sim.robots]
+    for step in range(170):
+        obs, *_ = batch.step(torch.ones(1000, len(ACTIONS)))  # what a driven player asks for is ignored
+        driven, here = driven + (where() - here).norm(dim=2), where()
+        spins.append(wp.to_torch(batch.data.qvel)[:, turn].cpu())
+    spins = torch.stack(spins)[30:]
+    for robot in range(2):
+        for k, name in enumerate(MANNERS):
+            some = drawn[:, robot] == k
+            assert 130 < some.sum() < 270
+            assert (driven[some, robot].median() > 1.5) == (name in CRUISES), (robot, name)
+            rate, change = spins[:, some, robot].mean(0).abs().median(), spins[:, some, robot].std(0).median()
+            assert {"parked": rate < .1, "cruising": rate < .2, "spinning": rate > 2 and change < .2,
+                    "whirling": rate > 2, "restless": change > .5}[name], (robot, name, rate, change)
+    # The player knows how it was told to drive.
+    told = obs["state"][:, [STATE.index(f"last_{name}") for name in ACTIONS[:3]]].cpu()
+    assert (told[drawn[:, 0] == MANNERS.index("parked")] == 0).all()
+    assert (told[drawn[:, 0] == MANNERS.index("spinning")][:, 2].abs() >= .4).all()
+    for wrong in ({"manner": "asleep"}, {"driver": {"parked": 0}}):
+        with pytest.raises(ValueError):
+            DuelBatch(1, "mover", **wrong)
 
 
 def test_matches_are_played_in_either_colour():

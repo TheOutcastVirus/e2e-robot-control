@@ -24,8 +24,8 @@ from tr_simulation_mujoco.drivetrain import MOTOR_TORQUE_SLOPE, SPEED_INTEGRAL_T
 from tr_simulation_mujoco.game import AIM_TOLERANCE, BALL_LIFETIME, HIT_SPEED
 from tr_simulation_mujoco.physics import COMMAND_LIMITS, Simulation
 
-from .duel import (ACTION_HZ, ACTIONS, CLEAR, CONTROL_HZ, FIELD, MOVER_SECONDS, MOVER_SPEED, MOVER_SPINS, OPPONENTS,
-                   PRIVILEGED, SCALE, SPAWN_GAP, STATE, WIN_BONUS, Duel)
+from .duel import (ACTION_HZ, ACTIONS, CLEAR, CONTROL_HZ, CRUISES, FIELD, MANNERS, MOVER_SECONDS, MOVER_SPEED,
+                   MOVER_SPINS, OPPONENTS, PRIVILEGED, SCALE, SPAWN_GAP, STATE, STEADY_SPIN, WHIRLS, WIN_BONUS, Duel)
 from .sim import ARENA, match_config
 
 BALLS = 32  # in play at once in a match; past that, the oldest leaves
@@ -34,11 +34,16 @@ SPAWNS = 4096  # places drawn in advance for robots to start at
 CONTACTS, ROWS = 64, 256
 PLAYING, WON, LOST, DRAW = range(4)
 STILL, MOVER, BOT, RIVAL = range(4)  # as in OPPONENTS
+ITSELF = -1  # the manner of a player that nothing else drives
+RESTLESS = MANNERS.index("restless")
 
 _HZ = wp.constant(wp.float64(CONTROL_HZ))
 _TICK = wp.constant(1.0 / CONTROL_HZ)
 _LIFETIME = wp.constant(round(BALL_LIFETIME * CONTROL_HZ))  # control steps
-_FIELD, _MOVER_SPEED, _MOVER_SECONDS = (wp.constant(wp.vec2(*pair)) for pair in (FIELD, MOVER_SPEED, MOVER_SECONDS))
+_FIELD, _MOVER_SPEED, _MOVER_SECONDS, _STEADY_SPIN = (
+    wp.constant(wp.vec2(*pair)) for pair in (FIELD, MOVER_SPEED, MOVER_SECONDS, STEADY_SPIN))
+_CRUISES, _WHIRLS = (wp.constant(wp.types.vector(len(MANNERS), int)(*(int(name in kind) for name in MANNERS)))
+                     for kind in (CRUISES, WHIRLS))
 _PLANE, _BOX, _MESH = (int(getattr(mujoco.mjtGeom, f"mjGEOM_{kind}")) for kind in ("PLANE", "BOX", "MESH"))
 _RIM = wp.constant(wp.types.matrix((7, 2), float)(*ball_model.RIM.ravel()))
 _DEPTH = wp.constant(wp.types.vector(7, float)(*ball_model.DEPTH))
@@ -135,7 +140,11 @@ class Fight:
     spread: wp.array[float]  # of the bot's next shot
     opponent: wp.array[int]
     team: wp.array[float]  # the player's: 1 blue, -1 red
-    motion: wp.array[wp.vec4]  # the mover's velocity in the world, its spin, and until when
+    # Of a driven player and the mover: its manner, the rate of its steady spin,
+    # and its velocity in the world, spin, and until when.
+    manner: wp.array2d[int]
+    steady: wp.array2d[float]
+    motion: wp.array2d[wp.vec4]
     ball: wp.array2d[wp.vec3]
     ball_velocity: wp.array2d[wp.vec3]
     ball_owner: wp.array2d[int]
@@ -271,25 +280,33 @@ def _middle(P: Pose, R: Robots, w: int) -> wp.vec3:
 
 
 @wp.func
-def _mover(P: Pose, R: Robots, G: Rules, F: Fight, w: int, now: float):
-    """Duel._mover, for robot 1 against robot 0."""
+def _wander(P: Pose, R: Robots, F: Fight, w: int, i: int, now: float):
+    """Duel.drive, into the robot's command."""
     top = wp.static(float(COMMAND_LIMITS[0]))
-    if now >= F.motion[w][3]:
+    if now >= F.motion[w, i][3]:
         rng = F.rng[w]
-        here = P.xpos[w, R.body[1]]
+        here = P.xpos[w, R.body[i]]
         x = wp.randf(rng, -_FIELD[0], _FIELD[0]) - here[0]
         y = wp.randf(rng, -_FIELD[1], _FIELD[1]) - here[1]
         speed = wp.randf(rng, _MOVER_SPEED[0], _MOVER_SPEED[1]) * top / wp.max(wp.sqrt(x * x + y * y), 1.0e-6)
         spin = float(0.0)
         if wp.randf(rng) < MOVER_SPINS:
             spin = wp.randf(rng, -1.0, 1.0) * wp.static(float(COMMAND_LIMITS[2]))
-        F.motion[w] = wp.vec4(speed * x, speed * y, spin, now + wp.randf(rng, _MOVER_SECONDS[0], _MOVER_SECONDS[1]))
+        F.motion[w, i] = wp.vec4(speed * x, speed * y, spin, now + wp.randf(rng, _MOVER_SECONDS[0], _MOVER_SECONDS[1]))
         F.rng[w] = rng
-    motion = F.motion[w]
-    turret = _turret(P, R, w, 1)
-    F.command[w, 1, 0] = turret[0] * motion[0] + turret[1] * motion[1]
-    F.command[w, 1, 1] = turret[0] * motion[1] - turret[1] * motion[0]
-    F.command[w, 1, 2] = motion[2]
+    motion = F.motion[w, i]
+    manner = F.manner[w, i]
+    share = float(_CRUISES[manner])
+    turret = _turret(P, R, w, i)
+    F.command[w, i, 0] = share * (turret[0] * motion[0] + turret[1] * motion[1])
+    F.command[w, i, 1] = share * (turret[0] * motion[1] - turret[1] * motion[0])
+    F.command[w, i, 2] = wp.where(manner == RESTLESS, motion[2], float(_WHIRLS[manner]) * F.steady[w, i])
+
+
+@wp.func
+def _mover(P: Pose, R: Robots, G: Rules, F: Fight, w: int, now: float):
+    """Duel._mover, for robot 1 against robot 0."""
+    _wander(P, R, F, w, 1, now)
     _track(P, R, F, w, _raised(P, R, G, w, 1, _middle(P, R, w)))
 
 
@@ -361,6 +378,10 @@ def _control(scale: wp.array[float], P: Pose, R: Robots, G: Rules, F: Fight):
         _fire(P, R, G, F, w, 1, now)
     for i in range(2):
         F.heat[w, i] = wp.max(0.0, F.heat[w, i] - G.cooling * _TICK)
+    if F.manner[w, 0] != ITSELF:
+        _wander(P, R, F, w, 0, float(now))
+        for k in range(3):
+            F.last[w, 0, k] = F.command[w, 0, k] / scale[k]
     _obey(scale, P, R, F, w, 0)
     if F.opponent[w] == BOT:
         _bot(P, R, G, F, w, now)
@@ -606,7 +627,7 @@ def _finish(P: Pose, G: Rules, F: Fight, reward: wp.array[float], done: wp.array
 @wp.kernel
 def _restart(done: wp.array[bool], start: wp.array[float], spawns: wp.array2d[wp.vec4], R: Robots, G: Rules, F: Fight,
              qpos: wp.array2d[float], qvel: wp.array2d[float], warmstart: wp.array2d[float],
-             ctrl: wp.array2d[float], overflow: wp.array[int], odds: wp.array[float]):
+             ctrl: wp.array2d[float], overflow: wp.array[int], odds: wp.array[float], manners: wp.array2d[float]):
     w = wp.tid()
     if not done[w]:
         return
@@ -645,7 +666,16 @@ def _restart(done: wp.array[bool], start: wp.array[float], spawns: wp.array2d[wp
     for k in range(BALLS):
         F.ball_owner[w, k] = -1
     F.spread[w] = wp.randf(rng, -0.23, 0.23)
-    F.motion[w] = wp.vec4()
+    for i in range(2):
+        F.motion[w, i] = wp.vec4()
+        rate = wp.randf(rng, _STEADY_SPIN[0], _STEADY_SPIN[1]) * wp.static(float(COMMAND_LIMITS[2]))
+        F.steady[w, i] = wp.where(wp.randf(rng) < 0.5, rate, -rate)
+        chance = wp.randf(rng)
+        F.manner[w, i] = ITSELF
+        for k in range(wp.static(len(MANNERS))):
+            if chance < manners[i, k]:
+                F.manner[w, i] = k
+                break
     drawn = wp.randf(rng)
     F.opponent[w] = wp.where(drawn < odds[0], STILL, wp.where(drawn < odds[1], MOVER, wp.where(
         drawn < odds[2], BOT, RIVAL)))
@@ -748,6 +778,17 @@ def _recolour(F: Fight, painted: float, swapped: wp.array[bool]):
 INFO = ("damage_dealt", "damage_taken", "hp", "enemy_hp", "shots", "seconds", "won", "broken", "overflow", "opponent")
 
 
+def chances(what, names, choice):
+    """One of `names`, or the odds of each, as what a number drawn from 0 to 1 is compared with."""
+    odds = choice if isinstance(choice, dict) else {choice: 1}
+    weights = np.array([odds.get(name, 0) for name in names], float)
+    if set(odds) - set(names) or weights.min() < 0 or weights.sum() <= 0:
+        raise ValueError(f"{what} must be one of {', '.join(names)}, or the odds of each")
+    cumulative = np.cumsum(weights / weights.sum())
+    cumulative[np.flatnonzero(weights)[-1]:] = 2  # rounding never draws one with no chance
+    return cumulative.astype(np.float32)
+
+
 class DuelBatch:
     """`worlds` matches at once. Everything in and out is a torch tensor on
     `device`, with one row per match, and safe to keep. The GPU's rounding
@@ -755,11 +796,12 @@ class DuelBatch:
     not play them out the same."""
 
     def __init__(self, worlds, opponent="bot", image_size=None, blue=True, seconds=60, random_spawns=True,
-                 privileged=False, rival=False, shadows=False, seed=0, device="cuda:0", **config):
+                 privileged=False, rival=False, shadows=False, seed=0, device="cuda:0", manner="restless",
+                 driver=None, **config):
         """As DuelEnv, but the camera is off unless image_size is given, and
         draws no shadows unless asked. blue: also None, for either colour,
-        drawn for each match. opponent: also a mix, as the odds of
-        each: {"still": 1, "mover": 1, "bot": 2}. rival: let step() play the
+        drawn for each match. opponent, manner, driver: also a mix, as the odds
+        of each: {"still": 1, "mover": 1, "bot": 2}. rival: let step() play the
         opponents called "rival" too; obs["rival"] is then their observation."""
         width, height = image_size or (480, 300)
         self.cfg = match_config(width, height, **{
@@ -790,6 +832,9 @@ class DuelBatch:
             self.sides = 2 if rival else 1
             self._odds = wp.zeros(len(OPPONENTS), dtype=float)
             self.set_opponent(opponent)
+            self._manners = wp.array(np.array([np.zeros(len(MANNERS)) if driver is None else
+                                               chances("driver", MANNERS, driver),
+                                               chances("manner", MANNERS, manner)], np.float32), dtype=float)
             self._action = wp.zeros((worlds, 2, len(ACTIONS)), dtype=float)
             self._reward, self._done = wp.zeros(worlds, dtype=float), wp.zeros(worlds, dtype=bool)
             self._info = wp.zeros((worlds, len(INFO)), dtype=float)
@@ -807,15 +852,10 @@ class DuelBatch:
 
     def set_opponent(self, opponent):
         """One of OPPONENTS, or the odds of each. For matches that start from now on."""
-        odds = opponent if isinstance(opponent, dict) else {opponent: 1}
-        weights = np.array([odds.get(name, 0) for name in OPPONENTS], float)
-        if set(odds) - set(OPPONENTS) or weights.min() < 0 or weights.sum() <= 0:
-            raise ValueError(f"opponent must be one of {', '.join(OPPONENTS)}, or the odds of each")
-        if weights[RIVAL] and self.sides == 1:
+        cumulative = chances("opponent", OPPONENTS, opponent)
+        if cumulative[BOT] < 1 and self.sides == 1:
             raise ValueError("a rival needs DuelBatch(rival=True)")
-        cumulative = np.cumsum(weights / weights.sum())
-        cumulative[np.flatnonzero(weights)[-1]:] = 2  # rounding never draws one with no chance
-        self._odds.assign(cumulative.astype(np.float32))
+        self._odds.assign(cumulative)
 
     def stagger(self):
         """Make the matches just reset end at different times, as if each had
@@ -905,7 +945,7 @@ class DuelBatch:
     def _restart_and_look(self):
         n, d = self.worlds, self.data
         wp.launch(_restart, n, [self._done, self._start, self._spawns, self._robots, self._rules, self.fight,
-                                d.qpos, d.qvel, d.qacc_warmstart, d.ctrl, d.overflow, self._odds])
+                                d.qpos, d.qvel, d.qacc_warmstart, d.ctrl, d.overflow, self._odds, self._manners])
         self._refresh()
         wp.launch(_observe, (n, self.sides), [self._pose, self._robots, self._solids, self._rules, self.fight,
                                               self._state, self._privileged])
@@ -976,7 +1016,8 @@ class DuelBatch:
                 ("aim", (n, 2), wp.vec2), ("last", (n, 2, len(ACTIONS)), float), ("command", (n, 2, 5), float),
                 ("integral", (n, 2, 4), float), ("hp", (n, 2), int), ("before", (n, 2), int), ("hits", (n, 2), int),
                 ("ammo", (n, 2), int), ("heat", (n, 2), float), ("ready", (n, 2), wp.float64), ("spread", n, float),
-                ("opponent", n, int), ("team", n, float), ("motion", n, wp.vec4),
+                ("opponent", n, int), ("team", n, float), ("manner", (n, 2), int),
+                ("steady", (n, 2), float), ("motion", (n, 2), wp.vec4),
                 ("ball", (n, BALLS), wp.vec3), ("ball_velocity", (n, BALLS), wp.vec3),
                 ("ball_owner", (n, BALLS), int), ("ball_fired", (n, BALLS), int)):
             setattr(out, name, wp.zeros(shape, dtype=kind))

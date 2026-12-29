@@ -4,3 +4,5 @@ __pycache__/
 # Datasets, checkpoints and run logs.
 /data/
 /runs/
+# What classical/build.sh builds.
+/build/
