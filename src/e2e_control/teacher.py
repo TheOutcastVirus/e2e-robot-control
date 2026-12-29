@@ -5,7 +5,7 @@ truth, with no camera. It cannot run on the robot; the camera model learns by
 copying it. For that it must not act on what no camera could show, so a
 limited one is told of the opponent only while it is in view (Sight).
 
-    python -m e2e_control.teacher train NAME [--hours 2] [--start CHECKPOINT] [--rivals] [--limited]
+    python -m e2e_control.teacher train NAME [--hours 2] [--start CHECKPOINT] [--rivals] [--limited] [--aims]
     python -m e2e_control.teacher evaluate CHECKPOINT [--against CHECKPOINT]
 """
 
@@ -21,7 +21,7 @@ import torch
 from torch import nn
 
 from . import RUNS
-from .duel import ACTIONS, FIELD, OPPONENTS, PRIVILEGED, STATE
+from .duel import ACTIONS, FIELD, MANNERS, OPPONENTS, PRIVILEGED, STATE
 
 # Whether the opponent is in view, whether it has been in this match, and how
 # long it has been gone, from 0 to 1 for FORGOTTEN seconds or more.
@@ -34,6 +34,12 @@ _COLUMN = {name: k for k, name in enumerate(TOLD)}
 _AIM, _CLEAR, _AHEAD, _LEFT = (_COLUMN[name] for name in ("aim_error", "clear_shot", "enemy_forward", "enemy_left"))
 _TEAM = STATE.index("team")
 _LAST = [STATE.index(f"last_{name}") for name in ACTIONS[:-1]]
+
+
+# For a teacher that only aims: how the player, whom something else drives, and
+# the opponent get about, as odds of MANNERS; and its Settings, where they differ.
+DRIVERS, FOES = (dict(zip(MANNERS, odds)) for odds in ((.25, .15, .1, .25, .25), (.1, .2, .2, .25, .25)))
+AIMS = {"first": (.6, .4, 0., 0.), "last": (.05, .95, 0., 0.), "crowd": 0., "shot": .05}
 
 
 @dataclass
@@ -84,11 +90,13 @@ def network(inputs, outputs, gain, hidden=(512, 256, 128)):
 
 class Teacher(nn.Module):
     """Gaussian driving and aiming, and a coin for the trigger. The critic is
-    told the whole truth, and which opponent it is. limited: see Sight."""
+    told the whole truth, and which opponent it is. limited: see Sight. aims:
+    something else drives, and only its turret and trigger count."""
 
-    def __init__(self, limited=False):
+    def __init__(self, limited=False, aims=False):
         super().__init__()
         self.register_buffer("limited", torch.tensor(limited))
+        self.register_buffer("aims", torch.tensor(aims))
         self.actor = network(INPUTS, len(ACTIONS), .01)
         self.critic = network(INPUTS + len(OPPONENTS), 1, 1.)
         self.log_std = nn.Parameter(torch.full((len(ACTIONS) - 1,), -.5))
@@ -130,13 +138,18 @@ class Teacher(nn.Module):
 
     def log_prob(self, action, mean, fire):
         z = (action[..., :-1] - mean) / self.log_std.exp()
-        return (-.5 * z ** 2 - self.log_std - .5 * math.log(2 * math.pi)).sum(-1) + nn.functional.logsigmoid(
+        return self.add(-.5 * z ** 2 - self.log_std - .5 * math.log(2 * math.pi)) + nn.functional.logsigmoid(
             fire * action[..., -1])
 
     def entropy(self, fire):
         p = fire.sigmoid()
-        return ((self.log_std + .5 * math.log(2 * math.pi * math.e)).sum()
+        return (self.add(self.log_std + .5 * math.log(2 * math.pi * math.e))
                 + nn.functional.softplus(fire) - p * fire)
+
+
+    def add(self, motions):
+        """The sum over the motions that are its own to make."""
+        return torch.where(self.aims, motions[..., 3:].sum(-1), motions.sum(-1))
 
 
 def in_view(obs):
@@ -356,7 +369,7 @@ class Trainer:
             self.shots = info["shots"] * ~done
             self.score.count(done, info, opponent, True)
             hit = self.env.cfg.game_damage / self.env.cfg.robot_hp
-            change = (action[:, :-1].clamp(-1, 1) - x[:, _LAST]).square().sum(-1)
+            change = self.teacher.add((action[:, :-1].clamp(-1, 1) - x[:, _LAST]).square())
             cost = s.shot * hit * fired + s.crowd * crowding(self.truth) * ~done + s.jerk * change
             reward = reward - self.skill * cost + (1 - self.skill) * s.guide * promise(self.truth) * ~done
             keep.append((x, truth, opponent, action, log_prob, mean, fire, reward, done))
@@ -381,7 +394,8 @@ class Trainer:
                     each[batch] for each in flat)
                 now, trigger = teacher.heads(x_)
                 with torch.no_grad():
-                    apart = divergence(mean_, std, fire_, now, teacher.log_std.exp(), trigger).mean().item()
+                    apart = divergence(mean_, std, fire_, now, teacher.log_std.exp(), trigger,
+                                       teacher.add).mean().item()
                     rate = self.optimizer.param_groups[0]
                     if apart > 2 * s.divergence:
                         rate["lr"] = max(rate["lr"] / 1.5, 1e-5)
@@ -427,11 +441,11 @@ class Trainer:
         return out
 
 
-def divergence(mean, std, fire, mean2, std2, fire2):
+def divergence(mean, std, fire, mean2, std2, fire2, add=lambda motions: motions.sum(-1)):
     """KL from the old policy to the new."""
     p = fire.sigmoid()
     trigger = p * (fire - fire2) + nn.functional.softplus(fire2) - nn.functional.softplus(fire)
-    return trigger + (torch.log(std2 / std) + (std ** 2 + (mean - mean2) ** 2) / (2 * std2 ** 2) - .5).sum(-1)
+    return trigger + add(torch.log(std2 / std) + (std ** 2 + (mean - mean2) ** 2) / (2 * std2 ** 2) - .5)
 
 
 TALLY = ("matches", "won", "lost", "dealt", "taken", "shots", "seconds", "broken")
@@ -488,6 +502,7 @@ def load(path, device="cuda:0"):
         raise ValueError(f"{path} was trained on other observations or actions")
     if tuple(kept["inputs"]) != TOLD:
         _widen(kept)
+    kept["teacher"].setdefault("aims", torch.tensor(False, device=device))  # before there were such
     teacher = Teacher().to(device)
     teacher.load_state_dict(kept["teacher"])
     return teacher, kept
@@ -517,19 +532,24 @@ def _widen(kept):
             values["limited"] = torch.tensor(False, device=values["mean"].device)
 
 
-def train(name, hours, start=None, seed=0, rivals=False, limited=False, **changes):
-    """limited: tell it of the opponent only what a camera could show, if `start` was not already so."""
+def train(name, hours, start=None, seed=0, rivals=False, limited=False, aims=False, **changes):
+    """limited: tell it of the opponent only what a camera could show, if `start` was not already so.
+    aims: have something else drive, so that it learns only to aim."""
     from .duel_gpu import DuelBatch
     folder = RUNS / name
     again = start is not None and Path(start).parent.resolve() == folder.resolve()
     folder.mkdir(parents=True, exist_ok=again)
     torch.manual_seed(seed)
-    settings = Settings(**changes)
-    env = DuelBatch(settings.worlds, "still", privileged=True, rival=rivals, seed=seed)
+    settings = Settings(**(AIMS if aims else {}) | changes)
+    driving = {"driver": DRIVERS, "manner": FOES} if aims else {}
+    env = DuelBatch(settings.worlds, "still", privileged=True, rival=rivals, seed=seed, **driving)
     teacher, kept = load(start) if start else (Teacher().to(env.device), None)
     if limited and not teacher.limited:
         teacher.limited.fill_(True)
         # It has to try things again, to find out how to look for the opponent.
+        teacher.log_std.data.clamp_(min=math.log(.15))
+    if aims and not teacher.aims:
+        teacher.aims.fill_(True)
         teacher.log_std.data.clamp_(min=math.log(.15))
     pool = None
     if rivals:
@@ -607,6 +627,7 @@ def main():
     training.add_argument("--rivals", action="store_true", help="fight copies of itself too")
     training.add_argument("--limited", action="store_true",
                           help="tell it of the opponent only what a camera could show, for a camera model to copy")
+    training.add_argument("--aims", action="store_true", help="only aim, while something else drives")
     training.add_argument("--seed", type=int, default=0)
     scoring = commands.add_parser("evaluate")
     scoring.add_argument("checkpoint")
@@ -614,7 +635,7 @@ def main():
     scoring.add_argument("--matches", type=int, default=256, help="against each opponent")
     args = parser.parse_args()
     if args.command == "train":
-        train(args.name, args.hours, args.start, args.seed, args.rivals, args.limited)
+        train(args.name, args.hours, args.start, args.seed, args.rivals, args.limited, args.aims)
     else:
         rival = playing(load(args.against)[0]) if args.against else None
         for name, result in evaluate(playing(load(args.checkpoint)[0]), args.matches, rival=rival).items():
