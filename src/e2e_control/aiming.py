@@ -4,7 +4,7 @@ Both robots are driven by a script that does not care who is aiming, so every
 aimer meets the same opponents doing the same things. The opponent starts in
 view, never fires and does not go down; what counts is how often it is hit.
 
-    python -m e2e_control.aiming run NAME (--stack | --player CHECKPOINT) [--each 32] [--delay 0]
+    python -m e2e_control.aiming run NAME (--stack [--centred] | --player CHECKPOINT) [--each 32] [--delay 0]
     python -m e2e_control.aiming compare NAME NAME...
 
 `run` writes runs/aiming/NAME.jsonl, one engagement per line. --stack is the
@@ -24,7 +24,7 @@ import numpy as np
 
 from . import RUNS
 from .duel import ACTION_HZ, ACTIONS, CONTROL_HZ, FIELD, MANNERS, DuelEnv
-from .sim import CAMERA_SIZE
+from .sim import CAMERA_FX, CAMERA_FY, CAMERA_SIZE
 
 SECONDS = 12  # the launcher's heat lets out 25 shots in this time, about what one robot's HP takes
 START = 1.5, 5.  # how far off the opponent starts, m
@@ -86,17 +86,30 @@ class Model:
         pass
 
 
+# What the team's nodes are told of a lens like the real one, but centred.
+CENTRED = {"classical_node_cpp": {"camera_matrix": [CAMERA_FX, 0., CAMERA_SIZE[0] / 2, 0., CAMERA_FY,
+                                                    CAMERA_SIZE[1] / 2, 0., 0., 1.]},
+           "ballistics_node_2": {"camera_cx": CAMERA_SIZE[0] / 2, "camera_cy": CAMERA_SIZE[1] / 2}}
+
+
 class Classical:
     """Aims with the team's nodes, given the best conditions there are."""
 
     image_size = CAMERA_SIZE[0] * FINER, CAMERA_SIZE[1] * FINER
 
-    def __init__(self, delay=0, joints=False, **parameters):
+    def __init__(self, delay=0, joints=False, centred=False, **parameters):
         """joints: whether the yaw the robot reports and is told is its joint's,
         so that a spinning chassis takes the turret with it between images, as in
         the team's simulator. Otherwise it is the turret's heading in the world,
-        held there, which suits the stack better. parameters: the nodes'."""
+        held there, which suits the stack better. centred: give the camera a
+        lens whose axis meets the middle of the image. The ballistics node takes
+        it to, when it aims straight at a plate, but the real one's is 37 pixels
+        above, so that it aims 2 degrees too high. parameters: the nodes'."""
         from .classical import Detector
+        self.lens = {}
+        if centred:
+            self.lens = {"cv_cx": self.image_size[0] / 2, "cv_cy": self.image_size[1] / 2}
+            parameters = CENTRED | parameters
         self.detector, self.delay, self.joints, self.parameters = Detector(), delay, joints, parameters
 
     def begin(self, env):
@@ -134,7 +147,7 @@ class Classical:
 
 def make(aimer):
     return DuelEnv("mover", image_size=aimer.image_size, privileged=True, driver="parked", seconds=SECONDS + 1,
-                   robot_hp=60000)
+                   robot_hp=60000, **getattr(aimer, "lens", {}))
 
 
 def engage(env, aimer, engagement, watcher=None):
@@ -259,13 +272,14 @@ def main():
     who.add_argument("--player", help="a checkpoint")
     running.add_argument("--each", type=int, default=32, help="engagements of each kind")
     running.add_argument("--joints", action="store_true", help="tell the stack its joint's yaw, not its heading")
+    running.add_argument("--centred", action="store_true", help="give the stack the centred lens it assumes")
     running.add_argument("--delay", type=int, default=0, help=f"from image to command, in steps of 1/{CONTROL_HZ} s")
     running.add_argument("--workers", type=int, default=10)
     comparing = commands.add_parser("compare")
     comparing.add_argument("names", nargs="+")
     args = parser.parse_args()
     if args.command == "run":
-        how = ("stack", {"joints": args.joints}) if args.stack else ("model", {"path": args.player})
+        how = ("stack", {"joints": args.joints, "centred": args.centred}) if args.stack else ("model", {"path": args.player})
         how[1]["delay"] = args.delay
         print(table({args.name: run(args.name, how, args.each, args.workers)}))
         return

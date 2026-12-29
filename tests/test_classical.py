@@ -5,6 +5,7 @@ import math
 import numpy as np
 import pytest
 
+from e2e_control import aiming
 from e2e_control.classical import BUILT, Detector, Stack
 from e2e_control.duel import CONTROL_HZ, DuelEnv
 
@@ -66,3 +67,17 @@ def test_it_leaves_its_own_team_alone(env, seen):
         commands = [stack.step(k / CONTROL_HZ, image=seen[0] if k % 5 == 0 else None, found=seen[1])
                     for k in range(60)]
     assert not any(command.plates or command.valid for command in commands)
+
+
+def test_it_aims_two_degrees_high_unless_the_lens_is_centred(monkeypatch):
+    # The ballistics node measures a plate's offset from the middle of the image, not from the lens's axis.
+    monkeypatch.setattr(aiming, "SECONDS", 1)
+    high = []
+    for centred in (False, True):
+        aimer = aiming.Classical(centred=centred)
+        env = aiming.make(aimer)
+        aiming.engage(env, aimer, aiming.Engagement(1, "parked", "parked"))
+        to_go, barrel = env.match.plate(0, 1) - env.match.muzzle(0)[0], env.match.muzzle(0)[1]
+        high.append(math.degrees(math.asin(barrel[2]) - math.atan2(to_go[2], math.hypot(*to_go[:2]))))
+        env.close()
+    assert high[0] - high[1] == pytest.approx(2, abs=.4)

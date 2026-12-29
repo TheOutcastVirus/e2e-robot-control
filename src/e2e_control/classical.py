@@ -5,7 +5,8 @@ their own that keeps the simulator's time (classical/lockstep). Only what
 surrounds them is replaced: here are the camera, the robot, and the detector,
 whose network this runs with PyTorch where the robot uses TensorRT. It gets what
 no calibration could improve on: the simulated camera's exact lens, and exactly
-where the lidar, the camera and the barrel are.
+where the lidar, the camera and the barrel are. The ballistics node does not use
+all of it, though (aiming.Classical's `centred`).
 """
 
 import math
