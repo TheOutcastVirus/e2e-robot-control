@@ -258,7 +258,7 @@ class Trainer:
             self.x = inputs(obs)
             fired = info["shots"] - self.shots
             self.shots = info["shots"] * ~done
-            self.score.count(done, info, opponent)
+            self.score.count(done, info, opponent, True)
             hit = self.env.cfg.game_damage / self.env.cfg.robot_hp
             change = (action[:, :-1].clamp(-1, 1) - x[:, _LAST]).square().sum(-1)
             cost = s.shot * hit * fired + s.crowd * crowding(self.x) * ~done + s.jerk * change
@@ -345,12 +345,12 @@ class Score:
         self.played = torch.zeros(len(OPPONENTS), len(TALLY), device=env.device)
         self.sums = torch.zeros(env.worlds, 2, device=env.device)  # dealt and taken, this match
 
-    def count(self, done, info, opponent):
-        """A step of every match, and which of them ended with it."""
+    def count(self, done, info, opponent, only):
+        """A step of every match, which of them ended with it, and the only ones that count."""
         self.sums += torch.stack([info["damage_dealt"], info["damage_taken"]], -1)
         row = torch.stack([torch.ones_like(info["won"]), info["won"], (info["hp"] < info["enemy_hp"]).float(),
                            *self.sums.unbind(-1), info["shots"], info["seconds"], info["broken"]], -1)
-        self.played.index_add_(0, opponent, row * done[:, None])
+        self.played.index_add_(0, opponent, row * (done & only)[:, None])
         self.sums *= ~done[:, None]
 
     def take(self):
@@ -474,7 +474,7 @@ def evaluate(player, matches=256, seed=1, rival=None, see=inputs, device="cuda:0
     score, on = Score(env), torch.ones(worlds, dtype=bool, device=device)
     while on.any():
         obs, _, done, info = env.step(player(see(obs)), rival(inputs(obs["rival"])) if rival else None)
-        score.count(done & on, info, kind)
+        score.count(done, info, kind, on)
         on &= ~done
     return score.take()
 

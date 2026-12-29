@@ -125,6 +125,7 @@ class Copier:
         self.memory = student.begin(env.worlds)
         # What it saw takes most of the GPU's memory, so the room for it is kept.
         self.images = self.obs["image"].new_empty((settings.rollout, *self.obs["image"].shape))
+        self.own = torch.zeros(env.worlds, dtype=bool, device=env.device)  # matches it played from start to end
         self.rank = torch.randperm(env.worlds, device=env.device) / env.worlds
 
     @torch.no_grad()
@@ -140,7 +141,8 @@ class Copier:
             keep.append((obs["state"], self.start, told, action, obs["privileged"], self.teacher.normal(x)))
             action = torch.where(led[:, None], told, action)
             self.obs, _, self.start, info = self.env.step(action, self.teacher(inputs(obs["rival"])))
-            self.score.count(self.start, info, opponent)
+            self.score.count(self.start, info, opponent, self.own)
+            self.own = torch.where(self.start, ~led, self.own & ~led)
         self.steps += self.settings.rollout * self.env.worlds
         return before, *(torch.stack(each) for each in zip(*keep))
 

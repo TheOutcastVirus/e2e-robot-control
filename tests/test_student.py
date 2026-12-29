@@ -98,11 +98,13 @@ def test_the_teacher_leads_at_first_and_then_lets_go():
     env, done = Lamp(), []
     step, env.step = env.step, lambda action, rival: done.append(action) or step(action, rival)
     copier = Copier(env, Student(16), Pointer(), Settings(worlds=64, rollout=8, led=1024))
-    for led in (1, .5, 0, 0):
+    for led, counted in ((1, 0), (.5, 0), (0, 32), (0, 64)):
         done.clear()
         _, _, _, told, did, _, _ = copier.collect()
         ours, theirs = ((torch.stack(done) == each).all(-1).all(0) for each in (did, told))
         assert theirs.sum() == led * 64 and ours.sum() == (1 - led) * 64
+        # Only matches it played from the start count: none of those the teacher led, or took over from.
+        assert sum(each["matches"] for each in copier.report().values()) == counted
 
 
 def test_it_plays_without_the_truth_and_remembers_as_it_goes():
