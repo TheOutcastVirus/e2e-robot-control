@@ -17,7 +17,6 @@ import torch
 
 from . import student, teacher
 from .duel import ACTION_HZ, OPPONENTS, DuelEnv
-from .teacher import inputs
 
 HEIGHT = 540
 ABOVE, FRONT = (420, HEIGHT), (864, HEIGHT)
@@ -70,9 +69,8 @@ class Film:
 
 def acting(player):
     """A player as a function from one observation, in numpy, to an action. For one match."""
-    decide = student.playing(player) if sees(player) else lambda obs: player(inputs(obs))
+    decide = (student if sees(player) else teacher).playing(player)
 
-    @torch.no_grad()
     def act(obs):
         return decide({name: torch.as_tensor(value)[None] for name, value in obs.items()})[0].numpy()
     return act

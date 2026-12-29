@@ -4,7 +4,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from e2e_control import student as module
+from e2e_control import student as module, teacher as teaching
 from e2e_control.duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE
 from e2e_control.student import Copier, Settings, Student, decide, load, playing, save
 from e2e_control.teacher import Teacher
@@ -134,13 +134,12 @@ def test_a_checkpoint_brings_back_the_same_student(tmp_path):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA GPU")
 def test_it_copies_and_is_scored_in_real_matches():
     from e2e_control.duel_gpu import DuelBatch
-    from e2e_control.teacher import evaluate
     teacher = Teacher().cuda()
     env = DuelBatch(16, dict.fromkeys(OPPONENTS, 1), (96, 60), blue=None, privileged=True, rival=True)
     copier = Copier(env, module.new(teacher), teacher, Settings(worlds=16, rollout=4, minibatches=2))
     news = copier.update(copier.collect())
     assert all(torch.tensor([news["motion"], news["trigger"], news["guess"]]).isfinite())
     assert {"driving", "turret", "trigger", "in_view"} == set(news["copy"])
-    scores = evaluate(playing(copier.student), 4, rival=teacher, see=lambda obs: obs, image_size=(96, 60), blue=None,
-                      seconds=1)
+    scores = teaching.evaluate(playing(copier.student), 4, rival=teaching.playing(teacher), image_size=(96, 60),
+                               blue=None, seconds=1)
     assert [scores[name]["matches"] for name in OPPONENTS] == [4] * 4

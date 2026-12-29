@@ -110,7 +110,7 @@ const CHARTS = [
    series: [{label: "Driving", color: "--s5", get: r => r.copy?.driving},
             {label: "Turret", color: "--s1", get: r => r.copy?.turret}], show: percent},
   {title: "Same trigger as the teacher", note: "Share of the time both would fire, or neither", series: one("Trigger", r => r.copy?.trigger), top: 1, show: percent},
-  {title: "Opponent in view", note: "Share of the time the camera has a clear view of it", series: one("In view", r => r.copy?.in_view), top: 1, show: percent},
+  {title: "Opponent in view", note: "Share of the time the camera has a clear view of it", series: one("In view", r => r.copy?.in_view ?? r.in_view), top: 1, show: percent},
   {title: "Aim error", note: "Degrees off the armour plate, when nothing blocks the shot", series: one("Aim error", r => r.aim_error * 180 / Math.PI), show: v => +v.toFixed(1) + "\u00b0"},
   {title: "Clear shot", note: "Share of the time nothing blocks the shot", series: one("Clear shot", r => r.clear), top: 1, show: percent},
   {title: "Crowding", note: "0% keeps 1.5 m from the opponent, 100% is within 1 m", series: one("Crowding", r => r.crowding), show: percent},

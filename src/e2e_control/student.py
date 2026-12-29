@@ -21,13 +21,11 @@ from torch import nn
 
 from . import RUNS, teacher as teaching
 from .duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE
-from .teacher import Score, inputs
+from .teacher import SIGHT, TOLD, Score, Sight, inputs
 
 SIZE = 480, 300  # of the image; at half this, a light bar 4 m away is thinner than a pixel
 _TEAM = STATE.index("team")
-_AIM, _CLEAR, _YAW, _AHEAD, _LEFT = (PRIVILEGED.index(name) for name in (
-    "aim_error", "clear_shot", "plate_yaw", "enemy_forward", "enemy_left"))
-_HALF_VIEW = math.radians(42.5)
+_AIM, _CLEAR, _IN_VIEW = (TOLD.index(name) for name in ("aim_error", "clear_shot", "in_view"))
 
 
 @dataclass
@@ -39,7 +37,7 @@ class Settings:
     learning_rate: float = 5e-4  # falls to a twentieth of this by the end
     led: float = 3e6  # steps over which the teacher hands the matches over to it
     trigger: float = .2  # weight of firing when the teacher would
-    guess: float = .1  # weight of guessing PRIVILEGED, which teaches it to see
+    guess: float = .1  # weight of guessing what the teacher is told, which teaches it to see and remember
     # Odds of each of OPPONENTS. The rival is the teacher.
     opponents: tuple = (.15, .25, .3, .3)
 
@@ -57,7 +55,7 @@ class Student(nn.Module):
         self.memory = nn.GRUCell(256 + 64, memory)
         self.trunk = nn.Sequential(nn.Linear(memory + 256 + 64, 256), nn.ELU())
         self.act = nn.Linear(256, len(ACTIONS))
-        self.guess = nn.Linear(256, len(PRIVILEGED))
+        self.guess = nn.Linear(256, len(PRIVILEGED) + len(SIGHT))
         nn.init.orthogonal_(self.act.weight, .01)
         nn.init.zeros_(self.act.bias)
         self.register_buffer("mean", torch.zeros(len(STATE)))
@@ -76,7 +74,8 @@ class Student(nn.Module):
         return torch.cat([self.seen(seen.float()), self.body((state - self.mean) / self.std)], -1)
 
     def think(self, looked, memory):
-        """The mean of each motion and the log-odds of firing, its guess at the truth, and its new memory."""
+        """The mean of each motion and the log-odds of firing, its guess at what
+        the teacher is told, and its new memory."""
         memory = self.memory(looked, memory)
         trunk = self.trunk(torch.cat([memory, looked], -1))
         return self.act(trunk), self.guess(trunk), memory
@@ -121,6 +120,7 @@ class Copier:
         self.steps, self.minutes, self.score = 0, 0., Score(env)
         self.obs = env.reset()
         env.stagger()
+        self.sight, self.their_sight = (Sight(teacher.limited, env.worlds, env.device) for _ in range(2))
         self.start = torch.ones(env.worlds, dtype=bool, device=env.device)
         self.memory = student.begin(env.worlds)
         # What it saw takes most of the GPU's memory, so the room for it is kept.
@@ -134,13 +134,14 @@ class Copier:
         before, keep = self.memory, []
         led = self.rank < 1 - self.steps / max(self.settings.led, 1)
         for t in range(self.settings.rollout):
-            obs, x, opponent = self.obs, inputs(self.obs), self.env.opponent.clone()
+            obs, opponent = self.obs, self.env.opponent.clone()
+            x, theirs = self.sight(obs, self.start), self.their_sight(obs["rival"], self.start)
             told = self.teacher(x)
             action, self.memory = self.student(obs["image"], obs["state"], self.memory * ~self.start[:, None])
             self.images[t] = obs["image"]
-            keep.append((obs["state"], self.start, told, action, obs["privileged"], self.teacher.normal(x)))
+            keep.append((obs["state"], self.start, told, action, inputs(obs), self.teacher.normal(x)))
             action = torch.where(led[:, None], told, action)
-            self.obs, _, self.start, info = self.env.step(action, self.teacher(inputs(obs["rival"])))
+            self.obs, _, self.start, info = self.env.step(action, self.teacher(theirs))
             self.score.count(self.start, info, opponent, self.own)
             self.own = torch.where(self.start, ~led, self.own & ~led)
         self.steps += self.settings.rollout * self.env.worlds
@@ -174,8 +175,7 @@ class Copier:
 
 def agreement(told, did, truth):
     """How close it came to the teacher, before learning from it."""
-    clear = truth[..., _CLEAR]
-    view = clear * (torch.atan2(truth[..., _LEFT], truth[..., _AHEAD]).abs() < _HALF_VIEW)
+    clear, view = truth[..., _CLEAR], truth[..., _IN_VIEW]
     off = (did - told).abs()
     return {"copy": {"driving": off[..., :3].mean().item(), "turret": off[..., 3:5].mean().item(),
                      "trigger": (off[..., 5] < 1).float().mean().item(), "in_view": view.mean().item()},
@@ -274,9 +274,9 @@ def main():
     if args.command == "train":
         train(args.name, args.teacher, args.hours, args.start, args.seed)
     else:
-        rival = teaching.load(args.against)[0] if args.against else None
-        scores = teaching.evaluate(playing(load(args.checkpoint)[0]), args.matches, rival=rival, see=lambda obs: obs,
-                                   image_size=SIZE, blue=None)
+        rival = teaching.playing(teaching.load(args.against)[0]) if args.against else None
+        scores = teaching.evaluate(playing(load(args.checkpoint)[0]), args.matches, rival=rival, image_size=SIZE,
+                                   blue=None)
         for name, result in scores.items():
             print(f"{name:6}", "  ".join(f"{key} {value:g}" for key, value in result.items()))
 

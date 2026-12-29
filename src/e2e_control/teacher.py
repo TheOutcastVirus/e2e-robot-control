@@ -2,9 +2,10 @@
 
 It learns by playing (PPO), from the robot's own state and the PRIVILEGED
 truth, with no camera. It cannot run on the robot; the camera model learns by
-copying it.
+copying it. For that it must not act on what no camera could show, so a
+limited one is told of the opponent only while it is in view (Sight).
 
-    python -m e2e_control.teacher train NAME [--hours 2] [--start CHECKPOINT] [--rivals]
+    python -m e2e_control.teacher train NAME [--hours 2] [--start CHECKPOINT] [--rivals] [--limited]
     python -m e2e_control.teacher evaluate CHECKPOINT [--against CHECKPOINT]
 """
 
@@ -20,11 +21,17 @@ import torch
 from torch import nn
 
 from . import RUNS
-from .duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE
+from .duel import ACTIONS, FIELD, OPPONENTS, PRIVILEGED, STATE
 
-INPUTS = len(STATE) + len(PRIVILEGED)
-_AIM, _CLEAR, _AHEAD, _LEFT = (len(STATE) + PRIVILEGED.index(name) for name in (
-    "aim_error", "clear_shot", "enemy_forward", "enemy_left"))
+# Whether the opponent is in view, whether it has been in this match, and how
+# long it has been gone, from 0 to 1 for FORGOTTEN seconds or more.
+SIGHT = ("in_view", "known", "gone")
+FORGOTTEN = 10
+HALF_VIEW = math.radians(42.5)  # the camera sees this far to either side
+TOLD = STATE + PRIVILEGED + SIGHT
+INPUTS = len(TOLD)
+_COLUMN = {name: k for k, name in enumerate(TOLD)}
+_AIM, _CLEAR, _AHEAD, _LEFT = (_COLUMN[name] for name in ("aim_error", "clear_shot", "enemy_forward", "enemy_left"))
 _TEAM = STATE.index("team")
 _LAST = [STATE.index(f"last_{name}") for name in ACTIONS[:-1]]
 
@@ -76,11 +83,12 @@ def network(inputs, outputs, gain, hidden=(512, 256, 128)):
 
 
 class Teacher(nn.Module):
-    """Gaussian driving and aiming, and a coin for the trigger. The critic also
-    knows which opponent it is."""
+    """Gaussian driving and aiming, and a coin for the trigger. The critic is
+    told the whole truth, and which opponent it is. limited: see Sight."""
 
-    def __init__(self):
+    def __init__(self, limited=False):
         super().__init__()
+        self.register_buffer("limited", torch.tensor(limited))
         self.actor = network(INPUTS, len(ACTIONS), .01)
         self.critic = network(INPUTS + len(OPPONENTS), 1, 1.)
         self.log_std = nn.Parameter(torch.full((len(ACTIONS) - 1,), -.5))
@@ -105,8 +113,8 @@ class Teacher(nn.Module):
         out = self.actor(self.normal(x))
         return out[..., :-1], out[..., -1]
 
-    def values(self, x, opponent):
-        return self.critic(torch.cat([self.normal(x), nn.functional.one_hot(opponent, len(OPPONENTS))], -1))[..., 0]
+    def values(self, truth, opponent):
+        return self.critic(torch.cat([self.normal(truth), nn.functional.one_hot(opponent, len(OPPONENTS))], -1))[..., 0]
 
     def forward(self, x):
         """What it does, without the exploring: actions as the environment takes them."""
@@ -131,11 +139,94 @@ class Teacher(nn.Module):
                 + nn.functional.softplus(fire) - p * fire)
 
 
+def in_view(obs):
+    """Whether a camera would show the opponent's near plate: ahead, with nothing in between."""
+    of = obs["privileged"][..., PRIVILEGED.index("clear_shot")] > 0
+    ahead, left = (obs["privileged"][..., PRIVILEGED.index(name)] for name in ("enemy_forward", "enemy_left"))
+    return of & (torch.atan2(left, ahead).abs() < HALF_VIEW)
+
+
 def inputs(obs):
-    """What a teacher sees. It plays either side the same, so its colour is left out."""
-    x = torch.cat([obs["state"], obs["privileged"]], -1)
+    """All of the truth, as TOLD. A teacher plays either side the same, so its colour is left out."""
+    seen = in_view(obs).float()
+    x = torch.cat([obs["state"], obs["privileged"], torch.stack([seen, seen, 0 * seen], -1)], -1)
     x[..., _TEAM] = 1
     return x
+
+
+class Sight:
+    """What players of a batch of matches are told, step after step. All of
+    the truth, or, if limited, of the opponent only what a camera could have
+    shown: everything while it is in view, and then where it was last seen, as
+    if it still stood there."""
+
+    def __init__(self, limited, worlds, device):
+        self.limited = bool(limited)
+        self.place = torch.zeros(worlds, 2, device=device)  # in the arena, m
+        self.last = torch.zeros(worlds, len(PRIVILEGED), device=device)
+        self.angles = torch.zeros(worlds, 3, device=device)  # its turret's and chassis's heading, and up to its plate
+        self.known = torch.zeros(worlds, dtype=bool, device=device)
+        self.gone = torch.zeros(worlds, device=device)
+
+    def __call__(self, obs, start=None):
+        """TOLD for each match. start: those that have just begun."""
+        x = inputs(obs)
+        if not self.limited:
+            return x
+        if start is not None:
+            self.known &= ~start
+        seen, get = in_view(obs), lambda name: x[:, _COLUMN[name]]
+        heading, here = torch.atan2(get("heading_sin"), get("heading_cos")), torch.stack([get("x"), get("y")], -1)
+        here = here * here.new_tensor(FIELD)
+        c, s = heading.cos(), heading.sin()
+        ahead, left = 5 * get("enemy_forward"), 5 * get("enemy_left")
+        place = here + torch.stack([c * ahead - s * left, s * ahead + c * left], -1)
+        angles = torch.stack([heading + torch.atan2(get("enemy_facing_sin"), get("enemy_facing_cos")),
+                              heading + torch.atan2(get("enemy_chassis_sin"), get("enemy_chassis_cos")),
+                              get("elevation") + get("plate_pitch")], -1)
+        self.place = torch.where(seen[:, None], place, self.place)
+        self.last = torch.where(seen[:, None], obs["privileged"], self.last)
+        self.angles = torch.where(seen[:, None], angles, self.angles)
+        self.known = self.known | seen
+        self.gone = torch.where(seen, 0, self.gone + 1 / 30 / FORGOTTEN).clamp(max=1)
+        self.gone = torch.where(self.known, self.gone, 1)
+        # Where that is from here, for those that cannot see it now.
+        away = self.place - here
+        ahead, left = c * away[:, 0] + s * away[:, 1], c * away[:, 1] - s * away[:, 0]
+        turret, chassis = self.angles[:, 0] - heading, self.angles[:, 1] - heading
+        yaw, pitch = torch.atan2(left, ahead), self.angles[:, 2] - get("elevation")
+        nothing = torch.zeros_like(yaw)
+        guess = {"enemy_forward": ahead / 5, "enemy_left": left / 5, "enemy_up": self._last("enemy_up"),
+                 "enemy_forward_speed": -get("forward_speed"), "enemy_left_speed": -get("left_speed"),
+                 "enemy_facing_sin": turret.sin(), "enemy_facing_cos": turret.cos(), "enemy_spin": nothing,
+                 "enemy_aim_error": self._last("enemy_aim_error"), "aim_error": torch.hypot(yaw, pitch),
+                 "enemy_heat": self._last("enemy_heat"), "enemy_ammo": self._last("enemy_ammo"),
+                 "plate_yaw": yaw, "plate_pitch": pitch, "clear_shot": nothing,
+                 "enemy_chassis_sin": chassis.sin(), "enemy_chassis_cos": chassis.cos()}
+        # Before it has been seen at all, there is only the horizon to look along.
+        level = {"plate_pitch": -get("elevation"), "aim_error": nothing + math.pi / 2}
+        told = {name: torch.where(self.known, value, level.get(name, nothing)) for name, value in guess.items()}
+        out = x.clone()
+        for name, value in told.items():
+            out[:, _COLUMN[name]] = torch.where(seen, get(name), value)
+        out[:, _COLUMN["known"]], out[:, _COLUMN["gone"]] = self.known.float(), self.gone
+        return out
+
+    def _last(self, name):
+        return self.last[:, PRIVILEGED.index(name)]
+
+
+def playing(teacher):
+    """A function from observations to actions, that remembers. For matches that start together, and once."""
+    sight = None
+
+    @torch.no_grad()
+    def act(obs):
+        nonlocal sight
+        if sight is None:
+            sight = Sight(teacher.limited, len(obs["state"]), obs["state"].device)
+        return teacher(sight(obs))
+    return act
 
 
 def advantages(rewards, values, dones, discount, trace):
@@ -237,7 +328,13 @@ class Trainer:
         self.mix()
         obs = self.env.reset()
         self.env.stagger()
-        self.x, self.theirs = inputs(obs), inputs(obs["rival"]) if self.rivals else None
+        self.sight, self.their_sight = (
+            Sight(self.teacher.limited, self.env.worlds, self.env.device) for _ in range(2))
+        self._see(obs)
+
+    def _see(self, obs, start=None):
+        self.x, self.truth = self.sight(obs, start), inputs(obs)
+        self.theirs = self.their_sight(obs["rival"], start) if self.rivals else None
 
     def mix(self):
         first, last = self.settings.first, self.settings.rivals if self.rivals else self.settings.last
@@ -247,39 +344,41 @@ class Trainer:
     def collect(self):
         s, keep = self.settings, []
         for _ in range(s.rollout):
-            x, opponent = self.x, self.env.opponent.clone()
+            x, truth, opponent = self.x, self.truth, self.env.opponent.clone()
             action, log_prob, mean, fire = self.teacher.sample(x)
             if self.rivals:
                 obs, reward, done, info = self.env.step(action.clamp(-1, 1), self.rivals.act(self.theirs))
                 self.rivals.count(done, opponent == OPPONENTS.index("rival"), info)
-                self.theirs = inputs(obs["rival"])
             else:
                 obs, reward, done, info = self.env.step(action.clamp(-1, 1))
-            self.x = inputs(obs)
+            self._see(obs, done)
             fired = info["shots"] - self.shots
             self.shots = info["shots"] * ~done
             self.score.count(done, info, opponent, True)
             hit = self.env.cfg.game_damage / self.env.cfg.robot_hp
             change = (action[:, :-1].clamp(-1, 1) - x[:, _LAST]).square().sum(-1)
-            cost = s.shot * hit * fired + s.crowd * crowding(self.x) * ~done + s.jerk * change
-            reward = reward - self.skill * cost + (1 - self.skill) * s.guide * promise(self.x) * ~done
-            keep.append((x, opponent, action, log_prob, mean, fire, reward, done))
+            cost = s.shot * hit * fired + s.crowd * crowding(self.truth) * ~done + s.jerk * change
+            reward = reward - self.skill * cost + (1 - self.skill) * s.guide * promise(self.truth) * ~done
+            keep.append((x, truth, opponent, action, log_prob, mean, fire, reward, done))
         self.steps += s.rollout * self.env.worlds
         return [torch.stack(each) for each in zip(*keep)]
 
     def update(self, rollout):
         s, teacher = self.settings, self.teacher
-        x, opponent, action, log_prob, mean, fire, reward, done = rollout
+        x, truth, opponent, action, log_prob, mean, fire, reward, done = rollout
         with torch.no_grad():
-            values = teacher.values(torch.cat([x, self.x[None]]), torch.cat([opponent, self.env.opponent[None]]))
+            values = teacher.values(torch.cat([truth, self.truth[None]]),
+                                    torch.cat([opponent, self.env.opponent[None]]))
             gain = advantages(reward, values, done, s.discount, s.trace)
             target, std = gain + values[:-1], teacher.log_std.exp().clone()
             gain = (gain - gain.mean()) / (gain.std() + 1e-8)
-        flat = [each.flatten(0, 1) for each in (x, opponent, action, log_prob, mean, fire, gain, target, values[:-1])]
+        flat = [each.flatten(0, 1) for each in (
+            x, truth, opponent, action, log_prob, mean, fire, gain, target, values[:-1])]
         losses, count = torch.zeros(3, device=x.device), 0
         for _ in range(s.epochs):
             for batch in torch.randperm(len(flat[0]), device=x.device).chunk(s.minibatches):
-                x_, opponent_, action_, old, mean_, fire_, gain_, target_, value_ = (each[batch] for each in flat)
+                x_, truth_, opponent_, action_, old, mean_, fire_, gain_, target_, value_ = (
+                    each[batch] for each in flat)
                 now, trigger = teacher.heads(x_)
                 with torch.no_grad():
                     apart = divergence(mean_, std, fire_, now, teacher.log_std.exp(), trigger).mean().item()
@@ -290,7 +389,7 @@ class Trainer:
                         rate["lr"] = min(rate["lr"] * 1.5, 2e-3)
                 ratio = (teacher.log_prob(action_, now, trigger) - old).exp()
                 actor = -torch.min(gain_ * ratio, gain_ * ratio.clamp(1 - s.clip, 1 + s.clip)).mean()
-                value = teacher.values(x_, opponent_)
+                value = teacher.values(truth_, opponent_)
                 near = value_ + (value - value_).clamp(-s.clip, s.clip)
                 critic = torch.max((value - target_) ** 2, (near - target_) ** 2).mean()
                 entropy = teacher.entropy(trigger).mean()
@@ -308,11 +407,12 @@ class Trainer:
         if self.rivals and self.updates % s.refresh == 0:
             self.rivals.add(self.steps)
             self.rivals.sit()
-        clear = x[..., _CLEAR]
+        clear = truth[..., _CLEAR]
         explained = 1 - (target - values[:-1]).var() / (target.var() + 1e-8)
         return dict(zip(("actor", "critic", "entropy"), (losses / count).tolist()), explained=explained.item(),
-                    aim_error=((x[..., _AIM] * clear).sum() / clear.sum().clamp(min=1)).item(),  # with a clear shot
-                    clear=clear.mean().item(), crowding=crowding(x).mean().item(),
+                    aim_error=((truth[..., _AIM] * clear).sum() / clear.sum().clamp(min=1)).item(),  # with a clear shot
+                    clear=clear.mean().item(), crowding=crowding(truth).mean().item(),
+                    in_view=truth[..., _COLUMN["in_view"]].mean().item(),
                     rate=self.optimizer.param_groups[0]["lr"], std=teacher.log_std.exp().tolist())
 
     def report(self):
@@ -377,33 +477,48 @@ def save(path, trainer):
     torch.save({"teacher": trainer.teacher.state_dict(), "optimizer": trainer.optimizer.state_dict(),
                 "steps": trainer.steps, "minutes": trainer.minutes, "skill": trainer.skill,
                 "settings": asdict(trainer.settings), "rivals": trainer.rivals.members if trainer.rivals else [],
-                "inputs": STATE + PRIVILEGED, "actions": ACTIONS}, partial)
+                "inputs": TOLD, "actions": ACTIONS}, partial)
     partial.replace(path)
 
 
 def load(path, device="cuda:0"):
     """A trained teacher, and everything else in its checkpoint."""
     kept = torch.load(path, map_location=device, weights_only=True)
-    if tuple(kept["inputs"]) != STATE + PRIVILEGED or tuple(kept["actions"]) != ACTIONS:
+    if tuple(kept["actions"]) != ACTIONS or tuple(kept["inputs"]) not in (TOLD, STATE + PRIVILEGED):
         raise ValueError(f"{path} was trained on other observations or actions")
+    if tuple(kept["inputs"]) != TOLD:
+        _widen(kept)
     teacher = Teacher().to(device)
-    _widen(kept, teacher.critic[0].weight.shape)
     teacher.load_state_dict(kept["teacher"])
     return teacher, kept
 
 
-def _widen(kept, shape):
-    """Make room in an older checkpoint's critic for opponents added since."""
-    old = kept["teacher"]["critic.0.weight"].shape
-    if old == shape:
-        return
-    for values in (kept["teacher"], *kept["optimizer"]["state"].values()):
+def _widen(kept):
+    """Make room in a checkpoint from before SIGHT, and in its critic for rivals if it is from before those.
+    The new inputs count for nothing until it learns to use them."""
+    new, told, kinds = len(SIGHT), INPUTS - len(SIGHT), len(OPPONENTS)
+
+    def wider(value):
+        if value.ndim == 2 and value.shape[1] == told:
+            return nn.functional.pad(value, (0, new))
+        if value.ndim == 2 and told < value.shape[1] <= told + kinds:
+            blank = value.new_zeros(len(value), new)
+            return nn.functional.pad(torch.cat([value[:, :told], blank, value[:, told:]], 1),
+                                     (0, told + kinds - value.shape[1]))
+        return value
+
+    rivals = [member["weights"] for member in kept.get("rivals", [])]
+    for values in (kept["teacher"], *kept["optimizer"]["state"].values(), *rivals):
         for name, value in values.items():
-            if value.shape == old:
-                values[name] = nn.functional.pad(value, (0, shape[1] - old[1]))
+            # A flag is about as often 0 as 1.
+            values[name] = nn.functional.pad(value, (0, new), value={"mean": .5, "var": .25}[name]) if name in (
+                "mean", "var") else wider(value)
+        if "mean" in values:
+            values["limited"] = torch.tensor(False, device=values["mean"].device)
 
 
-def train(name, hours, start=None, seed=0, rivals=False, **changes):
+def train(name, hours, start=None, seed=0, rivals=False, limited=False, **changes):
+    """limited: tell it of the opponent only what a camera could show, if `start` was not already so."""
     from .duel_gpu import DuelBatch
     folder = RUNS / name
     again = start is not None and Path(start).parent.resolve() == folder.resolve()
@@ -412,6 +527,10 @@ def train(name, hours, start=None, seed=0, rivals=False, **changes):
     settings = Settings(**changes)
     env = DuelBatch(settings.worlds, "still", privileged=True, rival=rivals, seed=seed)
     teacher, kept = load(start) if start else (Teacher().to(env.device), None)
+    if limited and not teacher.limited:
+        teacher.limited.fill_(True)
+        # It has to try things again, to find out how to look for the opponent.
+        teacher.log_std.data.clamp_(min=math.log(.15))
     pool = None
     if rivals:
         members = kept.get("rivals", []) if again else []
@@ -461,10 +580,9 @@ def describe(news):
 
 
 @torch.no_grad()
-def evaluate(player, matches=256, seed=1, rival=None, see=inputs, device="cuda:0", **config):
+def evaluate(player, matches=256, seed=1, rival=None, device="cuda:0", **config):
     """Full matches against each opponent, from the same starts for the same
-    seed. player: from what `see` makes of an observation to actions. rival:
-    a teacher to play as one too."""
+    seed. player, and rival to play one too: functions of the observations (see `playing`)."""
     from .duel_gpu import DuelBatch
     kinds = len(OPPONENTS) if rival else len(OPPONENTS) - 1
     worlds = matches * kinds
@@ -473,7 +591,7 @@ def evaluate(player, matches=256, seed=1, rival=None, see=inputs, device="cuda:0
     obs, kind = env._observation(), env.opponent.clone()
     score, on = Score(env), torch.ones(worlds, dtype=bool, device=device)
     while on.any():
-        obs, _, done, info = env.step(player(see(obs)), rival(inputs(obs["rival"])) if rival else None)
+        obs, _, done, info = env.step(player(obs), rival(obs["rival"]) if rival else None)
         score.count(done, info, kind, on)
         on &= ~done
     return score.take()
@@ -487,6 +605,8 @@ def main():
     training.add_argument("--hours", type=float, default=2.)
     training.add_argument("--start", help="a checkpoint to go on from")
     training.add_argument("--rivals", action="store_true", help="fight copies of itself too")
+    training.add_argument("--limited", action="store_true",
+                          help="tell it of the opponent only what a camera could show, for a camera model to copy")
     training.add_argument("--seed", type=int, default=0)
     scoring = commands.add_parser("evaluate")
     scoring.add_argument("checkpoint")
@@ -494,10 +614,10 @@ def main():
     scoring.add_argument("--matches", type=int, default=256, help="against each opponent")
     args = parser.parse_args()
     if args.command == "train":
-        train(args.name, args.hours, args.start, args.seed, args.rivals)
+        train(args.name, args.hours, args.start, args.seed, args.rivals, args.limited)
     else:
-        rival = load(args.against)[0] if args.against else None
-        for name, result in evaluate(load(args.checkpoint)[0], args.matches, rival=rival).items():
+        rival = playing(load(args.against)[0]) if args.against else None
+        for name, result in evaluate(playing(load(args.checkpoint)[0]), args.matches, rival=rival).items():
             print(f"{name:6}", "  ".join(f"{key} {value:g}" for key, value in result.items()))
 
 

@@ -1,12 +1,15 @@
+import copy
+import math
 import types
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 
 from e2e_control.duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE
-from e2e_control.teacher import (INPUTS, Rivals, Settings, Teacher, Trainer, advantages, divergence, inputs, load,
-                                 save, summary)
+from e2e_control.teacher import (INPUTS, SIGHT, TOLD, Rivals, Settings, Sight, Teacher, Trainer, advantages,
+                                 divergence, in_view, inputs, load, playing, save, summary)
 
 
 class Target:
@@ -20,7 +23,7 @@ class Target:
         self.odds = odds
 
     def reset(self):
-        self.x = torch.rand(self.worlds, INPUTS) * 2 - 1
+        self.x = torch.rand(self.worlds, len(STATE) + len(PRIVILEGED)) * 2 - 1
         return self._obs()
 
     def stagger(self):
@@ -103,18 +106,99 @@ def test_an_older_checkpoint_makes_room_for_new_opponents(tmp_path):
     trainer = Trainer(Target(), Teacher(), Settings())
     trainer.update(trainer.collect())
     save(tmp_path / "a.pt", trainer)
-    kept = torch.load(tmp_path / "a.pt", weights_only=True)
-    old = trainer.teacher.critic[0].weight.shape
-    for values in (kept["teacher"], *kept["optimizer"]["state"].values()):
-        for name, value in values.items():
-            if value.shape == old:
-                values[name] = value[:, :-1].clone()
-    torch.save(kept, tmp_path / "a.pt")
-    again, kept = load(tmp_path / "a.pt", "cpu")
-    x, bot = torch.randn(8, INPUTS), torch.full((8,), OPPONENTS.index("bot"))
-    torch.testing.assert_close(again.values(x, bot), trainer.teacher.values(x, bot))
-    Trainer(Target(), again, Settings()).optimizer.load_state_dict(kept["optimizer"])
-    assert kept["optimizer"]["state"][1 + 8]["exp_avg"].shape == old
+    now = torch.load(tmp_path / "a.pt", weights_only=True)
+    shape, told = trainer.teacher.critic[0].weight.shape, INPUTS - len(SIGHT)
+    for kinds in (len(OPPONENTS), len(OPPONENTS) - 1):  # before SIGHT, and before rivals too
+        kept = copy.deepcopy(now)
+        kept["inputs"], kept["rivals"] = STATE + PRIVILEGED, [{"weights": {**kept["teacher"]}}]
+        for values in (kept["teacher"], kept["rivals"][0]["weights"], *kept["optimizer"]["state"].values()):
+            values.pop("limited", None)
+            for name, value in values.items():
+                if name in ("mean", "var"):
+                    values[name] = value[:told].clone()
+                elif value.ndim == 2 and value.shape[1] == INPUTS:
+                    values[name] = value[:, :told].clone()
+                elif value.shape == shape:
+                    values[name] = torch.cat([value[:, :told], value[:, INPUTS:INPUTS + kinds]], 1)
+        torch.save(kept, tmp_path / "b.pt")
+        again, kept = load(tmp_path / "b.pt", "cpu")
+        x, bot = torch.randn(8, INPUTS), torch.full((8,), OPPONENTS.index("bot"))
+        x[:, told:] = torch.tensor([1., 1, 0])
+        # What it has never been told changes nothing.
+        first, last = again(x), again.values(x, bot)
+        with torch.no_grad():
+            for net in (trainer.teacher.actor, trainer.teacher.critic):
+                net[0].weight[:, told:INPUTS] = 0
+        torch.testing.assert_close(first, trainer.teacher(x))
+        torch.testing.assert_close(last, trainer.teacher.values(x, bot))
+        Trainer(Target(), again, Settings()).optimizer.load_state_dict(kept["optimizer"])
+        assert kept["optimizer"]["state"][1 + 8]["exp_avg"].shape == shape and not again.limited
+        again.load_state_dict(kept["rivals"][0]["weights"], strict=False)
+
+
+def test_it_is_told_only_what_a_camera_could_show():
+    from e2e_control.duel import DuelEnv
+    env, rng = DuelEnv("still", image_size=None, privileged=True, seconds=20), np.random.default_rng(1)
+    sight, lost, blind = Sight(True, 1, "cpu"), 0, 0
+    names = ("enemy_forward", "enemy_left", "enemy_up", "enemy_forward_speed", "enemy_left_speed", "enemy_facing_sin",
+             "enemy_facing_cos", "enemy_chassis_sin", "enemy_chassis_cos", "plate_yaw", "plate_pitch", "aim_error")
+    columns = [TOLD.index(name) for name in names]
+    hidden = [k for k, name in enumerate(PRIVILEGED) if name not in ("heat", "ammo", "enemy_hp")]
+    for seed in range(4):
+        obs, over, seen, start = env.reset(seed=seed)[0], False, False, True
+        step, where = 0, None
+        while not over:
+            obs = {name: torch.as_tensor(value)[None] for name, value in obs.items()}
+            view, truth = in_view(obs).item(), inputs(obs)
+            before = copy.deepcopy(sight)
+            told, start = sight(obs, torch.tensor([start])), False
+            seen |= view
+            place = env.sim.data.xpos[env.sim.robots[1].body].copy()
+            where = place if view else where
+            assert told[0, TOLD.index("known")] == seen
+            if view:
+                torch.testing.assert_close(told, truth)
+            else:
+                # Nothing about the opponent gets through, whatever it does.
+                other = {**obs, "privileged": obs["privileged"].clone()}
+                other["privileged"][:, hidden] = torch.randn(len(hidden))
+                other["privileged"][:, PRIVILEGED.index("clear_shot")] = 0
+                torch.testing.assert_close(before(other, torch.tensor([step == 0])), told)
+                assert told[0, TOLD.index("in_view")] == 0 and told[0, TOLD.index("clear_shot")] == 0
+                near = 5 * math.hypot(*truth[0, columns[:2]])
+                if seen and np.linalg.norm(place - where) < .02 and near > .8:  # unless rammed, it is where it was
+                    off = (told - truth)[0, columns].abs()
+                    off[names.index("plate_yaw")] = math.remainder(off[names.index("plate_yaw")], 2 * math.pi)
+                    lost += 1
+                    # From another side another plate faces it, up to .3 m from the one it saw.
+                    limit = [.08] * 9 + [.05 + .6 / near] * 3
+                    assert (off < torch.tensor(limit)).all(), (off, near)
+                    assert told[0, TOLD.index("gone")] > 0
+                elif not seen:
+                    blind += 1
+                    assert told[0, TOLD.index("gone")] == 1
+                    assert told[0, [TOLD.index("enemy_forward"), TOLD.index("enemy_left")]].tolist() == [0, 0]
+            if step % 20 == 0:
+                action = np.array([*rng.uniform(-1, 1, 4), 0, -1])
+            obs, _, over, _, _ = env.step(action)
+            step += 1
+    assert lost > 300 and blind > 30
+    all_of_it = Sight(False, 1, "cpu")
+    obs = {name: torch.as_tensor(value)[None] for name, value in obs.items()}
+    torch.testing.assert_close(all_of_it(obs), inputs(obs))
+
+
+def test_playing_remembers_only_if_limited():
+    x = torch.randn(4, len(STATE) + len(PRIVILEGED))
+    hide = lambda clear: {"state": x[:, :len(STATE)], "privileged": x[:, len(STATE):].index_fill(
+        1, torch.tensor([PRIVILEGED.index("clear_shot")]), clear).index_fill(1, torch.tensor([0]), 1.)}
+    for limited in (True, False):
+        teacher = Teacher(limited)
+        torch.nn.init.normal_(teacher.actor[-1].weight, std=.05)
+        act = playing(teacher)
+        never = playing(teacher)(hide(0.))
+        act(hide(1.))
+        assert torch.allclose(act(hide(0.)), never) != limited
 
 
 def test_rivals_are_past_copies_and_the_hard_ones_play_more():
