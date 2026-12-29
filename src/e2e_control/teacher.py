@@ -231,9 +231,7 @@ class Trainer:
         self.steps, self.minutes = 0, 0.
         self.skill = 0.  # 0 to 1, for how far to the last mix of opponents
         self.start()
-        self.shots = torch.zeros(env.worlds, device=self.x.device)
-        self.played = torch.zeros(len(OPPONENTS), len(TALLY), device=self.x.device)  # since the last report
-        self.sums = torch.zeros(env.worlds, 2, device=self.x.device)  # dealt and taken, this match
+        self.shots, self.score = torch.zeros(env.worlds, device=self.x.device), Score(env)
 
     def start(self):
         self.mix()
@@ -260,7 +258,7 @@ class Trainer:
             self.x = inputs(obs)
             fired = info["shots"] - self.shots
             self.shots = info["shots"] * ~done
-            self._tally(done, info, opponent)
+            self.score.count(done, info, opponent)
             hit = self.env.cfg.game_damage / self.env.cfg.robot_hp
             change = (action[:, :-1].clamp(-1, 1) - x[:, _LAST]).square().sum(-1)
             cost = s.shot * hit * fired + s.crowd * crowding(self.x) * ~done + s.jerk * change
@@ -268,13 +266,6 @@ class Trainer:
             keep.append((x, opponent, action, log_prob, mean, fire, reward, done))
         self.steps += s.rollout * self.env.worlds
         return [torch.stack(each) for each in zip(*keep)]
-
-    def _tally(self, done, info, opponent):
-        self.sums += torch.stack([info["damage_dealt"], info["damage_taken"]], -1)
-        row = torch.stack([torch.ones_like(info["won"]), info["won"], (info["hp"] < info["enemy_hp"]).float(),
-                           *self.sums.unbind(-1), info["shots"], info["seconds"], info["broken"]], -1)
-        self.played.index_add_(0, opponent, row * done[:, None])
-        self.sums *= ~done[:, None]
 
     def update(self, rollout):
         s, teacher = self.settings, self.teacher
@@ -326,12 +317,11 @@ class Trainer:
 
     def report(self):
         """How the matches that ended since the last report went, by opponent."""
-        out = summary(self.played, self.env.cfg.game_damage)
+        out = self.score.take()
         still = out.get("still")
         if still and still["matches"] >= 20:
             self.skill = min(1., max(self.skill, still["dealt"] / self.env.cfg.robot_hp / .8))
             self.mix()
-        self.played.zero_()
         if self.rivals:
             out["rivals"] = self.rivals.report()
         return out
@@ -345,6 +335,29 @@ def divergence(mean, std, fire, mean2, std2, fire2):
 
 
 TALLY = ("matches", "won", "lost", "dealt", "taken", "shots", "seconds", "broken")
+
+
+class Score:
+    """How matches went, by opponent."""
+
+    def __init__(self, env):
+        self.damage = env.cfg.game_damage
+        self.played = torch.zeros(len(OPPONENTS), len(TALLY), device=env.device)
+        self.sums = torch.zeros(env.worlds, 2, device=env.device)  # dealt and taken, this match
+
+    def count(self, done, info, opponent):
+        """A step of every match, and which of them ended with it."""
+        self.sums += torch.stack([info["damage_dealt"], info["damage_taken"]], -1)
+        row = torch.stack([torch.ones_like(info["won"]), info["won"], (info["hp"] < info["enemy_hp"]).float(),
+                           *self.sums.unbind(-1), info["shots"], info["seconds"], info["broken"]], -1)
+        self.played.index_add_(0, opponent, row * done[:, None])
+        self.sums *= ~done[:, None]
+
+    def take(self):
+        """The summary since the last."""
+        out = summary(self.played, self.damage)
+        self.played.zero_()
+        return out
 
 
 def summary(tally, damage):
@@ -431,14 +444,15 @@ def train(name, hours, start=None, seed=0, rivals=False, **changes):
     save(folder / "latest.pt", trainer)
 
 
+def results(news):
+    """A few words on how each opponent went."""
+    return [f"{name} won {r['won']:.0%} lost {r['lost']:.0%} dealt {r['dealt']:.0f} taken {r['taken']:.0f} "
+            f"hits {r['hit_rate']:.0%}" for name, r in news.items() if name in OPPONENTS]
+
+
 def describe(news):
     parts = [f"{news['minutes']:6.1f} min {news['steps'] / 1e6:7.1f}M steps, skill {news['skill']:.2f}, "
-             f"off by {math.degrees(news['aim_error']):.0f} deg, clear {news['clear']:.0%}"]
-    for name in OPPONENTS:
-        if name in news:
-            r = news[name]
-            parts.append(f"{name} won {r['won']:.0%} lost {r['lost']:.0%} dealt {r['dealt']:.0f} "
-                         f"taken {r['taken']:.0f} hits {r['hit_rate']:.0%}")
+             f"off by {math.degrees(news['aim_error']):.0f} deg, clear {news['clear']:.0%}", *results(news)]
     pool = news.get("rivals", {})
     if "first_won" in pool:
         parts.append(f"against its first version won {pool['first_won']:.0%} lost {pool['first_lost']:.0%}, "
@@ -447,25 +461,22 @@ def describe(news):
 
 
 @torch.no_grad()
-def evaluate(player, matches=256, seed=1, rival=None, device="cuda:0", **config):
+def evaluate(player, matches=256, seed=1, rival=None, see=inputs, device="cuda:0", **config):
     """Full matches against each opponent, from the same starts for the same
-    seed. player, and rival to play one too: inputs (matches x INPUTS) to actions."""
+    seed. player: from what `see` makes of an observation to actions. rival:
+    a teacher to play as one too."""
     from .duel_gpu import DuelBatch
     kinds = len(OPPONENTS) if rival else len(OPPONENTS) - 1
     worlds = matches * kinds
     env = DuelBatch(worlds, privileged=True, rival=rival is not None, seed=seed, device=device, **config)
     env.fight.opponent.assign(torch.arange(kinds).repeat_interleave(matches).int().numpy())
     obs, kind = env._observation(), env.opponent.clone()
-    tally = torch.zeros(len(OPPONENTS), len(TALLY), device=device)
-    sums, on = torch.zeros(worlds, 2, device=device), torch.ones(worlds, dtype=bool, device=device)
+    score, on = Score(env), torch.ones(worlds, dtype=bool, device=device)
     while on.any():
-        obs, _, done, info = env.step(player(inputs(obs)), rival(inputs(obs["rival"])) if rival else None)
-        sums += torch.stack([info["damage_dealt"], info["damage_taken"]], -1) * on[:, None]
-        row = torch.stack([torch.ones_like(info["won"]), info["won"], (info["hp"] < info["enemy_hp"]).float(),
-                           *sums.unbind(-1), info["shots"], info["seconds"], info["broken"]], -1)
-        tally.index_add_(0, kind, row * (done & on)[:, None])
+        obs, _, done, info = env.step(player(see(obs)), rival(inputs(obs["rival"])) if rival else None)
+        score.count(done & on, info, kind)
         on &= ~done
-    return summary(tally, env.cfg.game_damage)
+    return score.take()
 
 
 def main():

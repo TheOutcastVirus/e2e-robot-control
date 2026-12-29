@@ -154,8 +154,8 @@ class BatchCamera:
         mjw.refit_bvh(self.model, self.data, context)
         mjw.render(self.model, self.data, context)
         if self._lobes[0] + self._lobes[1] > 0:
-            wp.launch(_bars, small, [context.seg_data, self._team, self.swapped, self._radiance, self.width, self.height,
-                                     self._source])
+            wp.launch(_bars, small, [context.seg_data, self._team, self.swapped, self._radiance, self.width,
+                                     self.height, self._source])
             for weights, glow in zip(self._weights, self._glows):
                 wp.launch(_blur, small, [self._source, weights, False, self._across])
                 wp.launch(_blur, small, [self._across, weights, True, glow])
