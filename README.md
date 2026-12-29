@@ -26,6 +26,7 @@ ROS is not needed.
 | `src/e2e_control/duel_gpu.py` | The same 1v1, thousands of matches at once on the GPU. For training |
 | `src/e2e_control/camera_gpu.py` | Its camera |
 | `src/e2e_control/teacher.py` | The teacher: a player told where the opponent is, and its training |
+| `src/e2e_control/student.py` | The camera model, which learns by copying the teacher |
 | `src/e2e_control/watch.py` | Films matches a player plays |
 | `src/e2e_control/dashboard.py` | A live web page of training |
 | `tests/` | Tests, including the GPU version against the CPU one |
@@ -80,6 +81,7 @@ parts of the simulator has to be copied into `duel_gpu.py` or `camera_gpu.py`;
 
 - `opponent` can also be a mix, as the odds of each: `{"still": 1, "bot": 2}`.
   `set_opponent` changes it for matches that start from then on.
+- `blue=None` has each match played in either colour, drawn at random.
 - With `rival=True`, `step(actions, rival_actions)` also plays the opponents drawn as
   `rival`, from what `obs["rival"]` shows them.
 - A match that ends starts again by itself: its `reward`, `over` and `info` belong to the
@@ -106,7 +108,7 @@ steps a second with the camera at 480 x 300, and 2,800 without it.
 ## The teacher
 
 The teacher plays the 1v1 from `state` and `privileged`, without the camera. Learning to
-fight is much faster that way. It cannot run on the robot; the camera model will learn by
+fight is much faster that way. It cannot run on the robot; the camera model learns by
 copying it.
 
 ```bash
@@ -132,6 +134,20 @@ version it started from (a fixed measure of progress), and up to 24 past version
 which it meets the hardest most often. The rest are against the other opponents, so that
 it does not forget them.
 
+After 1.5 hours of this, starting from a teacher that had already trained 1.5 hours, it
+won 256 of 256 matches against the one it started from.
+
+### Limited to what a camera could show
+
+A teacher that knows where the opponent is behind a wall, or behind its own back, does
+things that nobody could copy by looking. So the last step is `--limited`: it is told of
+the opponent only while it is in the camera's view, and after that where it was last seen
+and how long ago. It then learns to look for it.
+
+```bash
+uv run python -m e2e_control.teacher train NAME --start runs/RIVALS/latest.pt --rivals --limited
+```
+
 ### Its results
 
 `runs/NAME/` gets `log.jsonl` every 20 seconds and the checkpoint `latest.pt` every 5
@@ -145,6 +161,35 @@ uv run python -m e2e_control.teacher evaluate runs/NAME/latest.pt
 ```bash
 uv run python -m e2e_control.watch runs/NAME/latest.pt match.mp4 --opponent bot
 ```
+
+## The camera model
+
+This is the one meant for the robot. It plays from the camera at 480 x 300 and `STATE`,
+30 times a second, and has a memory (a GRU) for what it can no longer see.
+
+```bash
+uv run python -m e2e_control.student train NAME --teacher runs/LIMITED/latest.pt --hours 2
+```
+
+It learns by copying a limited teacher. It plays 512 matches at once by itself, and at
+every step is corrected to what the teacher would have done there (DAgger), so it also
+sees how to recover from its own mistakes. At first the teacher takes turns with it. It
+also has to guess what the teacher is told about the opponent, which helps it learn to
+see; nothing uses that guess afterwards. Matches are played in either colour.
+
+It is not shown its own last command: it would learn to repeat that instead of looking.
+
+`runs/NAME/` is as for the teacher, and so are `evaluate` and films:
+
+```bash
+uv run python -m e2e_control.student evaluate runs/NAME/latest.pt --against runs/LIMITED/latest.pt
+```
+
+```bash
+uv run python -m e2e_control.watch runs/NAME/latest.pt match.mp4 --opponent bot
+```
+
+## Watching training
 
 To see training live, on this machine at <http://127.0.0.1:8797> and over the tailnet:
 
