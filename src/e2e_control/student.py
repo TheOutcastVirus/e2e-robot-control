@@ -12,6 +12,7 @@ to recover from its own mistakes.
 import argparse
 import json
 import math
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -35,8 +36,8 @@ _AIM, _CLEAR, _IN_VIEW = (TOLD.index(name) for name in ("aim_error", "clear_shot
 class Settings:
     worlds: int = 512
     rollout: int = 32  # steps between updates, and that it learns to remember over
-    epochs: int = 1
-    minibatches: int = 8
+    epochs: int = 2
+    minibatches: int = 16
     learning_rate: float = 5e-4  # falls to a twentieth of this by the end
     led: float = 3e6  # steps over which the teacher, who plays them all at first, hands the matches over
     trigger: float = .2  # weight of firing when the teacher would
@@ -219,6 +220,9 @@ def train(name, taught_by, hours, start=None, seed=0, **changes):
     folder = RUNS / name
     again = start is not None and Path(start).parent.resolve() == folder.resolve()
     folder.mkdir(parents=True, exist_ok=again)
+    # Images fill most of the GPU's memory; this keeps gaps from wasting the rest.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    torch.backends.cudnn.benchmark = True
     torch.manual_seed(seed)
     settings = Settings(**changes)
     teacher = teaching.load(taught_by)[0].requires_grad_(False)
