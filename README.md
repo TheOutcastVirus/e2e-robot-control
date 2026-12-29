@@ -148,6 +148,9 @@ and how long ago. It then learns to look for it.
 uv run python -m e2e_control.teacher train NAME --start runs/RIVALS/latest.pt --rivals --limited
 ```
 
+After 45 minutes of this it won 79% of 256 matches against the teacher it started from,
+which still knew where its opponent was all the time.
+
 ### Its results
 
 `runs/NAME/` gets `log.jsonl` every 20 seconds and the checkpoint `latest.pt` every 5
@@ -188,6 +191,22 @@ uv run python -m e2e_control.student evaluate runs/NAME/latest.pt --against runs
 ```bash
 uv run python -m e2e_control.watch runs/NAME/latest.pt match.mp4 --opponent bot
 ```
+
+After 2 hours (47 million steps) on an RTX 4090, over 512 new matches against each:
+
+| Opponent | Won | Lost | HP taken | HP lost | Balls that hit |
+| --- | --- | --- | --- | --- | --- |
+| `still` | 99.4% | 0% | 394 | 0 | 88% |
+| `mover` | 100% | 0% | 399 | 0 | 86% |
+| `bot` | 100% | 0% | 400 | 22 | 87% |
+| The teacher it copied | 33% | 66% | 363 | 381 | 89% |
+
+An equal of the teacher would win half. It finds the opponent as fast as the teacher
+does, and is furthest from what the teacher would do just after losing sight of it. It
+was still gaining on the teacher at the end, but slowly: 29% of matches won after 80
+minutes, 32% in the last 10.
+
+These are matches in the simulator, without what it does not model yet (see above).
 
 ## Watching training
 
