@@ -77,6 +77,16 @@ def test_it_learns_to_copy_what_it_sees_and_remembers():
     assert copier.steps == 61 * 8 * 64
 
 
+def test_from_a_teacher_that_only_aims_it_learns_nothing_about_driving():
+    env = Lamp()
+    copier = Copier(env, Student(16), Pointer(aims=True), Settings(worlds=64, rollout=8, minibatches=2, led=0))
+    before = copier.student.act.weight.detach().clone()
+    news = copier.update(copier.collect())
+    changed = (copier.student.act.weight.detach() != before).any(1)
+    assert changed.tolist() == [False] * 3 + [True] * 3
+    assert "driving" not in news["copy"] and "turret" in news["copy"]
+
+
 def test_following_a_rollout_is_the_same_as_playing_it():
     student = Student(32)
     images = torch.randint(0, 255, (5, 3, 60, 96, 3), dtype=torch.uint8)

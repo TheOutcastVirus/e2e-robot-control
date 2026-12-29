@@ -3,7 +3,8 @@
 It sees the front camera and STATE, never PRIVILEGED, and remembers what it
 saw. It learns by copying the teacher: it plays the matches itself, and at every
 step is told what the teacher would have done there (DAgger), so it also learns
-to recover from its own mistakes.
+to recover from its own mistakes. From a teacher that only aims it learns only
+that, while something else drives.
 
     python -m e2e_control.student train NAME --teacher CHECKPOINT [--hours 2] [--start CHECKPOINT]
     python -m e2e_control.student evaluate CHECKPOINT [--against TEACHER]
@@ -44,6 +45,10 @@ class Settings:
     guess: float = .1  # weight of guessing what the teacher is told, which teaches it to see and remember
     # Odds of each of OPPONENTS. The rival is the teacher.
     opponents: tuple = (.15, .25, .3, .3)
+
+
+# Where they differ for one that only aims: nobody it meets shoots back.
+AIMS = {"opponents": teaching.AIMS["last"]}
 
 
 class Student(nn.Module):
@@ -125,6 +130,7 @@ class Copier:
         self.obs = env.reset()
         env.stagger()
         self.sight, self.their_sight = (Sight(teacher.limited, env.worlds, env.device) for _ in range(2))
+        self.motions = slice(3 if teacher.aims else 0, len(ACTIONS) - 1)  # that are its own to make
         self.start = torch.ones(env.worlds, dtype=bool, device=env.device)
         self.memory = student.begin(env.worlds)
         # What it saw takes most of the GPU's memory, so the room for it is kept.
@@ -162,7 +168,8 @@ class Copier:
                 # Where the teacher knows more than can be seen, half its choices
                 # are one way and half the other. This settles on the likelier,
                 # where a squared error would stop in the middle.
-                motion = nn.functional.smooth_l1_loss(out[..., :-1], told[:, some, :-1], beta=.05)
+                motion = nn.functional.smooth_l1_loss(
+                    out[..., self.motions], told[:, some][..., self.motions], beta=.05)
                 trigger = nn.functional.binary_cross_entropy_with_logits(
                     out[..., -1], (told[:, some, -1] > 0).float())
                 guess = nn.functional.smooth_l1_loss(guess, scaled[:, some, len(STATE):].clamp(-5, 5))
@@ -172,7 +179,10 @@ class Copier:
                 self.optimizer.step()
                 losses += torch.stack([motion, trigger, guess]).detach()
                 count += 1
-        return dict(zip(("motion", "trigger", "guess"), (losses / count).tolist())) | agreement(*rollout[3:6])
+        news = dict(zip(("motion", "trigger", "guess"), (losses / count).tolist())) | agreement(*rollout[3:6])
+        if self.teacher.aims:
+            del news["copy"]["driving"]
+        return news
 
     def report(self):
         return self.score.take()
@@ -224,11 +234,12 @@ def train(name, taught_by, hours, start=None, seed=0, **changes):
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     torch.backends.cudnn.benchmark = True
     torch.manual_seed(seed)
-    settings = Settings(**changes)
     teacher = teaching.load(taught_by)[0].requires_grad_(False)
+    settings = Settings(**(AIMS if teacher.aims else {}) | changes)
+    driving = {"driver": teaching.DRIVERS, "manner": teaching.FOES} if teacher.aims else {}
     student, kept = load(start) if start else (new(teacher), None)
     env = DuelBatch(settings.worlds, dict(zip(OPPONENTS, settings.opponents)), SIZE, blue=None, privileged=True,
-                    rival=True, seed=seed)
+                    rival=True, seed=seed, **driving)
     copier = Copier(env, student, teacher, settings)
     if kept:
         copier.optimizer.load_state_dict(kept["optimizer"])
@@ -258,9 +269,10 @@ def train(name, taught_by, hours, start=None, seed=0, **changes):
 
 def describe(news):
     copy = news["copy"]
+    driving = f"{copy['driving']:.3f} driving " if "driving" in copy else ""
     return " | ".join([
         f"{news['minutes']:6.1f} min {news['steps'] / 1e6:6.1f}M steps, off the teacher by "
-        f"{copy['driving']:.3f} driving {copy['turret']:.3f} turret, trigger {copy['trigger']:.0%}, "
+        f"{driving}{copy['turret']:.3f} turret, trigger {copy['trigger']:.0%}, "
         f"in view {copy['in_view']:.0%}, "
         f"aim {math.degrees(news['aim_error']):.0f} deg", *teaching.results(news)])
 

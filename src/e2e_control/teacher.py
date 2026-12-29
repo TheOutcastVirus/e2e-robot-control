@@ -146,7 +146,6 @@ class Teacher(nn.Module):
         return (self.add(self.log_std + .5 * math.log(2 * math.pi * math.e))
                 + nn.functional.softplus(fire) - p * fire)
 
-
     def add(self, motions):
         """The sum over the motions that are its own to make."""
         return torch.where(self.aims, motions[..., 3:].sum(-1), motions.sum(-1))
