@@ -29,7 +29,7 @@ def ask(tmp_path):
 
 
 def test_it_serves_the_page_and_the_reports(ask):
-    assert b"<title>Teacher training</title>" in ask("/")
+    assert b"<title>Robot training</title>" in ask("/")
     assert {run["name"] for run in json.loads(ask("/runs"))} == {"first", "second run"}
     # Whole reports only, and only those not seen yet.
     assert json.loads(ask("/log?run=second%20run")) == [{"minutes": 1}, {"minutes": 2}]

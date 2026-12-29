@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Teacher training</title>
+<title>Robot training</title>
 <link rel="icon" href="data:,">
 <style>
 :root {
@@ -55,7 +55,7 @@ th { color: var(--muted); font-weight: 500; border-top: 0; }
 [hidden] { display: none !important; }
 </style>
 <main>
-  <header><h1>Teacher training</h1><span id="status" role="status">Loading</span></header>
+  <header><h1>Robot training</h1><span id="status" role="status">Loading</span></header>
   <div class="controls">
     <label>Run <select id="run"></select></label>
     <label>Show <select id="range">
@@ -92,7 +92,10 @@ const clock = m => m >= 60 ? `${Math.floor(m / 60)} h ${Math.floor(m % 60)} min`
 
 const OPPONENTS = [["still", "Stationary", "--s1"], ["mover", "Moving", "--s2"], ["bot", "Bot", "--s3"],
                    ["rival", "Copies", "--s4"]];
-const each = key => OPPONENTS.map(([name, label, color]) => ({label, color, get: r => r[name]?.[key]}));
+// A teacher fights copies of itself; a camera model fights the teacher.
+const each = key => OPPONENTS.map(([name, label, color]) => ({
+  get label() { return name === "rival" && rows.some(r => r.copy) ? "Teacher" : label; },
+  color, get: r => r[name]?.[key]}));
 const one = (label, get, color = "--s1") => [{label, color, get}];
 const CHARTS = [
   {title: "Against its first version", note: "Matches against the teacher it started from",
@@ -103,12 +106,17 @@ const CHARTS = [
   {title: "Hit rate", note: "Share of its balls that hit", series: each("hit_rate"), top: 1, show: percent},
   {title: "Damage taken", note: "HP lost per match, out of 400, to those that shoot", series: each("taken").slice(2), show: whole},
   {title: "Match length", note: "Seconds. Shorter means faster wins; 60 is the limit", series: each("seconds"), top: 60, show: v => v.toFixed(0) + " s"},
+  {title: "Difference from the teacher", note: "How far its commands are from the teacher's, as a share of full speed",
+   series: [{label: "Driving", color: "--s5", get: r => r.copy?.driving},
+            {label: "Turret", color: "--s1", get: r => r.copy?.turret}], show: percent},
+  {title: "Same trigger as the teacher", note: "Share of the time both would fire, or neither", series: one("Trigger", r => r.copy?.trigger), top: 1, show: percent},
+  {title: "Opponent in view", note: "Share of the time the camera has a clear view of it", series: one("In view", r => r.copy?.in_view), top: 1, show: percent},
   {title: "Aim error", note: "Degrees off the armour plate, when nothing blocks the shot", series: one("Aim error", r => r.aim_error * 180 / Math.PI), show: v => +v.toFixed(1) + "\u00b0"},
   {title: "Clear shot", note: "Share of the time nothing blocks the shot", series: one("Clear shot", r => r.clear), top: 1, show: percent},
   {title: "Crowding", note: "0% keeps 1.5 m from the opponent, 100% is within 1 m", series: one("Crowding", r => r.crowding), show: percent},
   {title: "Hardest copy", note: "Lowest score against a past copy; a draw counts half", series: one("Hardest copy", r => r.rivals?.hardest), top: 1, show: percent},
   {title: "Difficulty", note: "0% is mostly stationary opponents, 100% is mostly the bot", series: one("Difficulty", r => r.rivals ? undefined : r.skill), top: 1, show: percent},
-  {title: "Exploration", note: "How much random variation it still adds to its commands", series: one("Exploration", r => r.std.reduce((a, b) => a + b) / r.std.length), show: v => v.toFixed(2)},
+  {title: "Exploration", note: "How much random variation it still adds to its commands", series: one("Exploration", r => r.std?.reduce((a, b) => a + b) / r.std?.length), show: v => v.toFixed(2)},
   {title: "Training speed", note: "Simulated steps per second, learning included", series: one("Steps per second", r => r.steps_per_second), show: short},
 ];
 
@@ -255,6 +263,7 @@ function render() {
     tile("Steps trained", short(now.steps), `${whole(now.steps / 30 / 3600)} hours of play`),
     tile("Training speed", short(now.steps_per_second), "steps per second"),
     now.rivals ? tile("Past copies", whole(now.rivals.pool), "it can be made to fight") :
+    now.copy ? tile("Turret difference", percent(now.copy.turret), "from what the teacher would do") :
     tile("Difficulty", percent(now.skill), now.skill < 1 ? "rising with its aim" : "all the way up"));
   cards.forEach(plot);
   const columns = [["Minutes", r => r.minutes.toFixed(1)], ["Steps", r => short(r.steps)],
