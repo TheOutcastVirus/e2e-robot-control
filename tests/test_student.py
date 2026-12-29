@@ -5,8 +5,8 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from e2e_control import student as module, teacher as teaching
-from e2e_control.duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE
-from e2e_control.student import Copier, Settings, Student, decide, load, playing, save
+from e2e_control.duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE, TURN
+from e2e_control.student import Copier, Outbox, Settings, Student, decide, load, playing, save
 from e2e_control.teacher import Teacher
 
 YAW, PITCH, CLEAR = (len(STATE) + PRIVILEGED.index(name) for name in ("plate_yaw", "plate_pitch", "clear_shot"))
@@ -87,6 +87,39 @@ def test_from_a_teacher_that_only_aims_it_learns_nothing_about_driving():
     assert "driving" not in news["copy"] and "turret" in news["copy"]
 
 
+def test_with_a_delay_it_learns_what_the_teacher_will_do_when_its_command_arrives():
+    env, done = Lamp(), []
+    step, env.step = env.step, lambda action, rival: done.append(action) or step(action, rival)
+    copier = Copier(env, Student(64), Pointer(),
+                    Settings(worlds=64, rollout=8, minibatches=4, led=0, epochs=2, delay=1))
+    copier.optimizer.param_groups[0]["lr"] = 2e-3
+    for _ in range(60):
+        copier.update(copier.collect())
+    done.clear()
+    _, _, starts, told, did, _, _ = copier.collect()
+    # A step on, the teacher drives by where the bar is now: a match's last step has no such time.
+    off = (did[:-1] - told[1:])[~starts[1:]].abs().mean(0)
+    assert off[0] < .05  # .25 if it did nothing
+    # And its commands do arrive a step late, or never if their match is over.
+    torch.testing.assert_close(torch.stack(done[1:]), did[:-1] * ~starts[1:, :, None])
+
+
+def test_commands_on_their_way_count_as_turned():
+    outbox, state = Outbox(2, 3, "cpu"), torch.zeros(3, len(STATE))
+    first, second = torch.rand(2, 3, len(ACTIONS))
+    assert not outbox.send(first).any() and not outbox.send(second).any()
+    to_go = [STATE.index("yaw_to_go"), STATE.index("pitch_to_go")]
+    turn = (first + second)[:, 3:5] * torch.tensor(TURN, dtype=torch.float)
+    seen = outbox.foresee(state)
+    torch.testing.assert_close(seen[:, to_go], turn)
+    assert not state.any() and seen.count_nonzero() == 6
+    # A match that has just begun has none.
+    seen = outbox.foresee(state, torch.tensor([False, True, False]))
+    assert not seen[1].any()
+    torch.testing.assert_close(seen[::2, to_go], turn[::2])
+    torch.testing.assert_close(outbox.send(first), first * torch.tensor([[1.], [0.], [1.]]))
+
+
 def test_following_a_rollout_is_the_same_as_playing_it():
     student = Student(32)
     images = torch.randint(0, 255, (5, 3, 60, 96, 3), dtype=torch.uint8)
@@ -132,15 +165,20 @@ def test_it_plays_without_the_truth_and_remembers_as_it_goes():
     assert not torch.allclose(playing(student)(obs), first)
 
 
-def test_a_checkpoint_brings_back_the_same_student(tmp_path):
+@pytest.mark.parametrize("delay", (0, 1))
+def test_a_checkpoint_brings_back_the_same_student(tmp_path, delay):
     student = module.new(Teacher())
-    copier = Copier(Lamp(), student, Pointer(), Settings(worlds=64, rollout=2))
+    student.delay = delay
+    copier = Copier(Lamp(), student, Pointer(), Settings(worlds=64, rollout=2, delay=delay))
     copier.update(copier.collect())
     save(tmp_path / "a.pt", copier, "somewhere")
     kept_settings = load(tmp_path / "a.pt", "cpu")[1]
     assert kept_settings["steps"] == 128 and kept_settings["taught_by"] == "somewhere"
-    obs = copier.obs
-    torch.testing.assert_close(playing(load(tmp_path / "a.pt", "cpu")[0])(obs), playing(student)(obs), rtol=0, atol=0)
+    obs, again = copier.obs, load(tmp_path / "a.pt", "cpu")[0]
+    assert again.delay == delay
+    act, same = playing(student), playing(again)
+    for _ in range(2):
+        torch.testing.assert_close(same(obs), act(obs), rtol=0, atol=0)
     torch.save({**kept_settings, "size": (1, 1)}, tmp_path / "b.pt")
     with pytest.raises(ValueError):
         load(tmp_path / "b.pt", "cpu")

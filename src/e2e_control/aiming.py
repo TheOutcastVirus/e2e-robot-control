@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 
 from . import RUNS
-from .duel import ACTION_HZ, ACTIONS, CONTROL_HZ, FIELD, MANNERS, DuelEnv
+from .duel import ACTION_HZ, ACTIONS, CONTROL_HZ, FIELD, MANNERS, SCALE, DuelEnv, foresee
 from .sim import CAMERA_FX, CAMERA_FY, CAMERA_SIZE
 
 SECONDS = 12  # the launcher's heat lets out 25 shots in this time, about what one robot's HP takes
@@ -64,6 +64,7 @@ class Model:
     def __init__(self, path, delay=0):
         from . import watch
         self.player, self.delay = watch.load(path), delay
+        self.player.delay = 0  # what it decides is held back here instead
         self.sees = watch.sees(self.player)
         self.image_size = self._size() if self.sees else None
 
@@ -77,10 +78,20 @@ class Model:
 
     def tick(self, env, k):
         if k % FRAME == 0:
-            self.due.append((k + self.delay, self.act(env._observe())))
+            obs = env._observe()
+            self.due.append((k + self.delay, self.act({**obs, "state": foresee(obs["state"], self._coming(k))})))
         while self.due and self.due[0][0] <= k:
             self.action = self.due.popleft()[1]
         env.tick(self.action)
+
+    def _coming(self, k):
+        """How far the commands it has given will turn the turret until its next takes effect, rad."""
+        turn, given, due = np.zeros(2), self.action, list(self.due)
+        for tick in range(k, k + self.delay):
+            while due and due[0][0] <= tick:
+                given = due.pop(0)[1]
+            turn += given[3:5] * SCALE[3:] / CONTROL_HZ
+        return turn
 
     def end(self):
         pass

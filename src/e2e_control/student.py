@@ -4,9 +4,11 @@ It sees the front camera and STATE, never PRIVILEGED, and remembers what it
 saw. It learns by copying the teacher: it plays the matches itself, and at every
 step is told what the teacher would have done there (DAgger), so it also learns
 to recover from its own mistakes. From a teacher that only aims it learns only
-that, while something else drives.
+that, while something else drives. With a delay, what it decides from an image
+takes effect that many images later, as on a real robot, and it copies what the
+teacher would do then.
 
-    python -m e2e_control.student train NAME --teacher CHECKPOINT [--hours 2] [--start CHECKPOINT]
+    python -m e2e_control.student train NAME --teacher CHECKPOINT [--hours 2] [--start CHECKPOINT] [--delay 1]
     python -m e2e_control.student evaluate CHECKPOINT [--against TEACHER]
 """
 
@@ -22,7 +24,7 @@ import torch
 from torch import nn
 
 from . import RUNS, teacher as teaching
-from .duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE
+from .duel import ACTIONS, OPPONENTS, PRIVILEGED, STATE, TURN, foresee
 from .teacher import SIGHT, TOLD, Score, Sight, inputs
 
 SIZE = 480, 300  # of the image; at half this, a light bar 4 m away is thinner than a pixel
@@ -42,6 +44,7 @@ class Settings:
     learning_rate: float = 5e-4  # falls to a twentieth of this by the end
     led: float = 3e6  # steps over which the teacher, who plays them all at first, hands the matches over
     trigger: float = .2  # weight of firing when the teacher would
+    delay: int = 0  # steps from an image to when what it decides from it takes effect
     guess: float = .1  # weight of guessing what the teacher is told, which teaches it to see and remember
     # Odds of each of OPPONENTS. The rival is the teacher.
     opponents: tuple = (.15, .25, .3, .3)
@@ -52,6 +55,8 @@ AIMS = {"opponents": teaching.AIMS["last"]}
 
 
 class Student(nn.Module):
+    delay = 0  # that it learned to play with
+
     def __init__(self, memory=384):
         super().__init__()
         self.eye = nn.Sequential(
@@ -108,17 +113,39 @@ def decide(out):
     return torch.cat([out[..., :-1].clamp(-1, 1), torch.where(out[..., -1:] > 0, 1., -1.)], -1)
 
 
+class Outbox:
+    """The commands of a batch of matches that are still on their way."""
+
+    def __init__(self, delay, matches, device):
+        self.coming = torch.zeros(delay, matches, len(ACTIONS), device=device)
+        self.turn = torch.as_tensor(TURN, dtype=torch.float32, device=device)
+
+    def foresee(self, state, start=None):
+        """STATE, allowing for them. start: matches that have just begun, where there are none."""
+        if start is not None:
+            self.coming = self.coming * ~start[:, None]
+        return foresee(state, self.coming[..., 3:5].sum(0) * self.turn)
+
+    def send(self, action):
+        """Send another, and get the one that takes effect now."""
+        due = torch.cat([self.coming, action[None]])
+        self.coming = due[1:]
+        return due[0]
+
+
 def playing(student):
-    """A function from observations to actions, that remembers. For matches that start together, and once."""
-    memory = None
+    """A function from observations to actions, that remembers. For matches that
+    start together, and once. The actions come with the delay it learned with."""
+    memory = outbox = None
 
     @torch.no_grad()
     def act(obs):
-        nonlocal memory
+        nonlocal memory, outbox
         if memory is None:
             memory = student.begin(len(obs["state"]))
-        action, memory = student(obs["image"], obs["state"], memory)
-        return action
+            outbox = Outbox(student.delay, len(memory), memory.device)
+        action, memory = student(obs["image"], outbox.foresee(obs["state"]), memory)
+        return outbox.send(action)
     return act
 
 
@@ -133,6 +160,7 @@ class Copier:
         self.motions = slice(3 if teacher.aims else 0, len(ACTIONS) - 1)  # that are its own to make
         self.start = torch.ones(env.worlds, dtype=bool, device=env.device)
         self.memory = student.begin(env.worlds)
+        self.outbox = Outbox(settings.delay, env.worlds, env.device)
         # What it saw takes most of the GPU's memory, so the room for it is kept.
         self.images = self.obs["image"].new_empty((settings.rollout, *self.obs["image"].shape))
         self.own = torch.zeros(env.worlds, dtype=bool, device=env.device)  # matches it played from start to end
@@ -147,11 +175,11 @@ class Copier:
         for t in range(self.settings.rollout):
             obs, opponent = self.obs, self.env.opponent.clone()
             x, theirs = self.sight(obs, self.start), self.their_sight(obs["rival"], self.start)
-            told = self.teacher(x)
-            action, self.memory = self.student(obs["image"], obs["state"], self.memory * ~self.start[:, None])
+            told, state = self.teacher(x), self.outbox.foresee(obs["state"], self.start)
+            action, self.memory = self.student(obs["image"], state, self.memory * ~self.start[:, None])
             self.images[t] = obs["image"]
-            keep.append((obs["state"], self.start, told, action, inputs(obs), self.teacher.normal(x)))
-            action = torch.where(led[:, None], told, action)
+            keep.append((state, self.start, told, action, inputs(obs), self.teacher.normal(x)))
+            action = self.outbox.send(torch.where(led[:, None], told, action))
             self.obs, _, self.start, info = self.env.step(action, self.teacher(theirs))
             self.score.count(self.start, info, opponent, self.own)
             self.own = torch.where(self.start, ~led, self.own & ~led)
@@ -160,26 +188,36 @@ class Copier:
 
     def update(self, rollout):
         s, student = self.settings, self.student
-        before, states, starts, told, _, truth, scaled = rollout
+        before, states, starts, told, did, truth, scaled = rollout
+        # Each decision is held against what the teacher would do when it takes
+        # effect, unless that is in another match, or not known yet.
+        steps = len(starts) - s.delay
+        told, truth, scaled = told[s.delay:], truth[s.delay:], scaled[s.delay:, :, len(STATE):].clamp(-5, 5)
+        counts = torch.ones_like(starts[:steps])
+        for later in range(1, s.delay + 1):
+            counts &= ~starts[later:later + steps]
         losses, count = torch.zeros(3, device=before.device), 0
         for _ in range(s.epochs):
             for some in torch.randperm(self.env.worlds, device=before.device).chunk(s.minibatches):
                 out, guess = student.follow(self.images[:, some], states[:, some], starts[:, some], before[some])
+                these = counts[:, some]
+                out, guess, wanted = out[:steps][these], guess[:steps][these], told[:, some][these]
                 # Where the teacher knows more than can be seen, half its choices
                 # are one way and half the other. This settles on the likelier,
                 # where a squared error would stop in the middle.
                 motion = nn.functional.smooth_l1_loss(
-                    out[..., self.motions], told[:, some][..., self.motions], beta=.05)
+                    out[..., self.motions], wanted[..., self.motions], beta=.05)
                 trigger = nn.functional.binary_cross_entropy_with_logits(
-                    out[..., -1], (told[:, some, -1] > 0).float())
-                guess = nn.functional.smooth_l1_loss(guess, scaled[:, some, len(STATE):].clamp(-5, 5))
+                    out[..., -1], (wanted[..., -1] > 0).float())
+                guess = nn.functional.smooth_l1_loss(guess, scaled[:, some][these])
                 self.optimizer.zero_grad()
                 (motion + s.trigger * trigger + s.guess * guess).backward()
                 nn.utils.clip_grad_norm_(student.parameters(), 1.)
                 self.optimizer.step()
                 losses += torch.stack([motion, trigger, guess]).detach()
                 count += 1
-        news = dict(zip(("motion", "trigger", "guess"), (losses / count).tolist())) | agreement(*rollout[3:6])
+        news = dict(zip(("motion", "trigger", "guess"), (losses / count).tolist()))
+        news |= agreement(told[counts], did[:steps][counts], truth[counts])
         if self.teacher.aims:
             del news["copy"]["driving"]
         return news
@@ -222,6 +260,7 @@ def load(path, device="cuda:0"):
         raise ValueError(f"{path} is not a camera model, or was trained on other observations or actions")
     student = Student().to(device)
     student.load_state_dict(kept["student"])
+    student.delay = kept["settings"].get("delay", 0)
     return student, kept
 
 
@@ -238,6 +277,7 @@ def train(name, taught_by, hours, start=None, seed=0, **changes):
     settings = Settings(**(AIMS if teacher.aims else {}) | changes)
     driving = {"driver": teaching.DRIVERS, "manner": teaching.FOES} if teacher.aims else {}
     student, kept = load(start) if start else (new(teacher), None)
+    student.delay = settings.delay
     env = DuelBatch(settings.worlds, dict(zip(OPPONENTS, settings.opponents)), SIZE, blue=None, privileged=True,
                     rival=True, seed=seed, **driving)
     copier = Copier(env, student, teacher, settings)
@@ -285,6 +325,8 @@ def main():
     training.add_argument("--teacher", required=True, help="the teacher's checkpoint")
     training.add_argument("--hours", type=float, default=2.)
     training.add_argument("--start", help="a camera model's checkpoint to go on from")
+    training.add_argument("--delay", type=int, default=0,
+                          help="from an image to when what it decides from it takes effect, in steps of 1/30 s")
     training.add_argument("--seed", type=int, default=0)
     scoring = commands.add_parser("evaluate")
     scoring.add_argument("checkpoint")
@@ -292,7 +334,7 @@ def main():
     scoring.add_argument("--matches", type=int, default=128, help="against each opponent")
     args = parser.parse_args()
     if args.command == "train":
-        train(args.name, args.teacher, args.hours, args.start, args.seed)
+        train(args.name, args.teacher, args.hours, args.start, args.seed, delay=args.delay)
     else:
         rival = teaching.playing(teaching.load(args.against)[0]) if args.against else None
         scores = teaching.evaluate(playing(load(args.checkpoint)[0]), args.matches, rival=rival, image_size=SIZE,

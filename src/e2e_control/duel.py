@@ -51,6 +51,9 @@ PRIVILEGED = (
     "plate_yaw", "plate_pitch", "clear_shot", "enemy_chassis_sin", "enemy_chassis_cos",
 )
 
+TURN = SCALE[3:] / ACTION_HZ  # how far a full command turns the turret in a step, rad
+_TO_GO = [STATE.index("yaw_to_go"), STATE.index("pitch_to_go")]
+
 WIN_BONUS = 1.0
 FIELD = 3.6, 5.6  # half extents within which robots spawn, m
 SPAWN_GAP = 1.5  # least distance between them, m
@@ -69,6 +72,15 @@ CRUISES, WHIRLS = ("cruising", "whirling", "restless"), ("spinning", "whirling")
 MOVER_SPEED, MOVER_SECONDS, MOVER_SPINS = (.3, 1.), (.4, 2.), .6
 STEADY_SPIN = .4, 1.  # of a steady spin, as a share of full speed, either way
 CLEAR = .04  # a ray that gets this close to a plate has reached it, m
+
+
+def foresee(state, turn):
+    """STATE for a player whose commands take effect late: its turret has as far
+    to go as it will once those on their way, which turn it by `turn` (yaw and
+    pitch, rad), have. Without it, it would correct the same error twice."""
+    state = state + 0
+    state[..., _TO_GO] += turn
+    return state
 
 
 class Duel(Match):
