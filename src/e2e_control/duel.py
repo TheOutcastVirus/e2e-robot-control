@@ -5,8 +5,9 @@ receives (STATE), and commands what it already accepts: chassis velocity,
 turret motion and the trigger (ACTIONS). The score is HP: what it takes off the
 opponent, less what it loses, and a bonus for winning.
 
-Not modelled yet, and needed before the real robot: sensor and command
-latency, sensor noise, lens distortion and varied lighting.
+Not modelled yet, and needed before the real robot: sensor noise, lens
+distortion and varied lighting. Commands take effect at once; a player that is
+to act late holds them back itself, and allows for them with foresee().
 """
 
 import math

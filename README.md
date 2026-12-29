@@ -15,7 +15,7 @@ uv sync
 uv run pytest
 ```
 
-ROS is not needed.
+ROS is not needed, except to run the team's auto-aim (see [Aiming only](#aiming-only)).
 
 ## Layout
 
@@ -27,6 +27,8 @@ ROS is not needed.
 | `src/e2e_control/camera_gpu.py` | Its camera |
 | `src/e2e_control/teacher.py` | The teacher: a player told where the opponent is, and its training |
 | `src/e2e_control/student.py` | The camera model, which learns by copying the teacher |
+| `src/e2e_control/aiming.py` | Scores how well something aims, the same way for a model and the team's auto-aim |
+| `src/e2e_control/classical.py`, `classical/` | Runs the team's own auto-aim nodes in this simulator |
 | `src/e2e_control/watch.py` | Films matches a player plays |
 | `src/e2e_control/dashboard.py` | A live web page of training |
 | `tests/` | Tests, including the GPU version against the CPU one |
@@ -62,7 +64,8 @@ simulated second.
 - **Reward:** the share of the opponent's HP taken, less the share lost, and 1 for
   winning or -1 for losing.
 
-Not modelled yet: latency, sensor noise, lens distortion and varied lighting.
+Not modelled yet: sensor noise, lens distortion and varied lighting. Commands take effect
+at once; only the camera model's training and the aiming benchmark can delay them.
 
 ### On the GPU
 
@@ -206,7 +209,103 @@ does, and is furthest from what the teacher would do just after losing sight of 
 was still gaining on the teacher at the end, but slowly: 29% of matches won after 80
 minutes, 32% in the last 10.
 
-These are matches in the simulator, without what it does not model yet (see above).
+These are matches in the simulator, without what it does not model yet (see above), and
+with commands that take effect at once. This model was not trained with a delay, so expect
+it to do much worse with one (see below).
+
+## Aiming only
+
+A smaller job, and one the team's auto-aim already does: something else drives, and the
+model only turns the turret and fires. So the two can be compared.
+
+```bash
+uv run python -m e2e_control.teacher train AIMER --start runs/LIMITED/latest.pt --aims --hours 0.9
+```
+
+```bash
+uv run python -m e2e_control.student train NAME --teacher runs/AIMER/latest.pt --start runs/CAMERA/latest.pt --hours 2
+```
+
+```bash
+uv run python -m e2e_control.student train LATE --teacher runs/AIMER/latest.pt --start runs/NAME/latest.pt --delay 1 --hours 1
+```
+
+With `--delay 1`, what the model decides from an image takes effect one image (33 ms)
+later. It copies what the teacher would do then, and is told how far its commands still on
+their way will turn the turret, which the robot's software also knows.
+
+### The benchmark
+
+`aiming.py` plays 12-second engagements, the same ones for every aimer: the opponent
+starts in view, 1.5 to 5 m away, and is parked, cruising, spinning, or both ("whirling"),
+while the player is parked or whirling. The opponent never fires.
+
+The team's auto-aim is its own compiled nodes and detector weights, run in step with the
+simulator. Building them needs ROS 2 Jazzy:
+
+```bash
+classical/build.sh
+```
+
+```bash
+uv run python -m e2e_control.aiming run TEAM --stack --centred --delay 5 --each 16 --workers 8
+```
+
+```bash
+uv run python -m e2e_control.aiming run MODEL --player runs/LATE/latest.pt --delay 5 --each 16
+```
+
+```bash
+uv run python -m e2e_control.aiming compare TEAM MODEL
+```
+
+`--delay` is from an image to its command, in steps of 1/150 s: 5 is 33 ms.
+
+`--centred` removes an error in the team's ballistics node. When it aims straight at a
+plate, it takes the lens's axis to meet the middle of the image; on the 85 degree lens it is
+37 pixels above, so the node aims 2 degrees too high. The team repo's `main` has a fix since
+commit `e041db2`, which the submodule here does not have yet.
+
+### Results
+
+Hits per engagement, over the same 128 engagements each. The heat limit allows about 25
+shots.
+
+| Aimer | No delay | 33 ms | 47 ms | 67 ms |
+| --- | --- | --- | --- | --- |
+| Team's auto-aim | 5.6 | | | |
+| Team's auto-aim, `--centred` | 7.7 | 7.4 | | 7.1 |
+| Camera model, trained without a delay | 15.3 | 5.0 | | |
+| Camera model, trained with 33 ms | | **15.1** | 12.4 | 5.2 |
+| The teacher it copied, which is told where the opponent is | 19.4 | | | |
+
+At 33 ms, by what the robots do:
+
+| Opponent | Player | Team's auto-aim, `--centred` | Camera model | Difference (95% interval) |
+| --- | --- | --- | --- | --- |
+| Parked | Parked | 21.8 | 20.8 | -1.1 (-4.7 to +1.2) |
+| Parked | Whirling | 6.2 | 12.0 | +5.8 (+1.3 to +10.0) |
+| Cruising | Parked | 6.5 | 17.0 | +10.5 (+7.7 to +13.3) |
+| Cruising | Whirling | 5.2 | 16.3 | +11.1 (+8.1 to +14.1) |
+| Spinning | Parked | 6.7 | 15.8 | +9.1 (+4.4 to +13.1) |
+| Spinning | Whirling | 4.4 | 12.0 | +7.6 (+5.1 to +10.4) |
+| Whirling | Parked | 4.6 | 13.9 | +9.2 (+5.8 to +12.6) |
+| Whirling | Whirling | 3.5 | 13.1 | +9.6 (+6.8 to +12.6) |
+| All | | 7.4 | 15.1 | +7.7 (+6.4 to +9.1) |
+
+What to keep in mind:
+
+- **The delay has to be the one it trained for.** At twice that, the model does worse than
+  the team's auto-aim, which hardly minds. Measure the robot's delay before training for
+  it. Commands that are ready early can be held back.
+- **The model sometimes loses the opponent for good.** In 7 of the 128 engagements it fired
+  fewer than 10 shots (the team's auto-aim: 1). In one it turned away from a parked opponent
+  in plain sight, and then stood facing a wall.
+- **The comparison favours the model.** It trained in this simulator, against opponents that
+  move in these same ways, though not in these engagements. The team's auto-aim is given the
+  simulated lens exactly and uses its detector weights for simulation, but nothing in it was
+  tuned on this benchmark. Neither has met the noise, lens distortion and light of the real
+  robot here.
 
 ## Watching training
 
