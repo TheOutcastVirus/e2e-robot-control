@@ -25,6 +25,9 @@ from .teacher import SIGHT, TOLD, Score, Sight, inputs
 
 SIZE = 480, 300  # of the image; at half this, a light bar 4 m away is thinner than a pixel
 _TEAM = STATE.index("team")
+# Its own last command is left out: the teacher's next is nearly the same, so it
+# would learn to repeat itself instead of looking.
+_FELT = [k for k, name in enumerate(STATE) if not name.startswith("last_")]
 _AIM, _CLEAR, _IN_VIEW = (TOLD.index(name) for name in ("aim_error", "clear_shot", "in_view"))
 
 
@@ -35,7 +38,7 @@ class Settings:
     epochs: int = 1
     minibatches: int = 8
     learning_rate: float = 5e-4  # falls to a twentieth of this by the end
-    led: float = 3e6  # steps over which the teacher hands the matches over to it
+    led: float = 3e6  # steps over which the teacher, who plays them all at first, hands the matches over
     trigger: float = .2  # weight of firing when the teacher would
     guess: float = .1  # weight of guessing what the teacher is told, which teaches it to see and remember
     # Odds of each of OPPONENTS. The rival is the teacher.
@@ -51,7 +54,7 @@ class Student(nn.Module):
         with torch.no_grad():
             seen = self.eye(torch.zeros(1, 3, SIZE[1], SIZE[0])).shape[1]
         self.seen = nn.Sequential(nn.Linear(seen, 256), nn.LayerNorm(256), nn.ELU())
-        self.body = nn.Sequential(nn.Linear(len(STATE), 64), nn.ELU())
+        self.body = nn.Sequential(nn.Linear(len(_FELT), 64), nn.ELU())
         self.memory = nn.GRUCell(256 + 64, memory)
         self.trunk = nn.Sequential(nn.Linear(memory + 256 + 64, 256), nn.ELU())
         self.act = nn.Linear(256, len(ACTIONS))
@@ -71,7 +74,7 @@ class Student(nn.Module):
         light = (image.permute(0, 3, 1, 2).to(torch.half if image.is_cuda else torch.float) / 255).sqrt()
         with torch.autocast(light.device.type, torch.bfloat16, enabled=light.is_cuda):
             seen = self.eye(light.contiguous(memory_format=torch.channels_last))
-        return torch.cat([self.seen(seen.float()), self.body((state - self.mean) / self.std)], -1)
+        return torch.cat([self.seen(seen.float()), self.body(((state - self.mean) / self.std)[:, _FELT])], -1)
 
     def think(self, looked, memory):
         """The mean of each motion and the log-odds of firing, its guess at what
@@ -126,13 +129,14 @@ class Copier:
         # What it saw takes most of the GPU's memory, so the room for it is kept.
         self.images = self.obs["image"].new_empty((settings.rollout, *self.obs["image"].shape))
         self.own = torch.zeros(env.worlds, dtype=bool, device=env.device)  # matches it played from start to end
-        self.rank = torch.randperm(env.worlds, device=env.device) / env.worlds
 
     @torch.no_grad()
     def collect(self):
         """Play on, and note what the teacher would have done."""
         before, keep = self.memory, []
-        led = self.rank < 1 - self.steps / max(self.settings.led, 1)
+        # Those the teacher leads change with every rollout, so it also takes over after mistakes.
+        share = 1 - self.steps / max(self.settings.led, 1)
+        led = torch.randperm(self.env.worlds, device=self.env.device) < share * self.env.worlds
         for t in range(self.settings.rollout):
             obs, opponent = self.obs, self.env.opponent.clone()
             x, theirs = self.sight(obs, self.start), self.their_sight(obs["rival"], self.start)

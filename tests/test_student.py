@@ -115,6 +115,11 @@ def test_it_plays_without_the_truth_and_remembers_as_it_goes():
     first, second = act(obs), act(obs)
     assert first.shape == (2, len(ACTIONS)) and first.abs().max() <= 1 and not torch.allclose(first, second)
     torch.testing.assert_close(playing(student)(obs), first)
+    # It is not shown its own last command, which it would learn to repeat.
+    obs["state"][:, [STATE.index(f"last_{name}") for name in ACTIONS]] += 1
+    torch.testing.assert_close(playing(student)(obs), first)
+    obs["state"][:, STATE.index("elevation")] += 1
+    assert not torch.allclose(playing(student)(obs), first)
 
 
 def test_a_checkpoint_brings_back_the_same_student(tmp_path):
