@@ -163,6 +163,17 @@ def test_opponents_are_drawn_by_their_odds_and_do_what_they_should():
             batch.set_opponent(wrong)
 
 
+def test_matches_are_played_in_either_colour():
+    team = STATE.index("team")
+    for blue, expected in ((True, {1}), (False, {-1}), (None, {1, -1})):
+        batch = DuelBatch(300, "still", seconds=1, blue=blue, rival=True, image_size=(48, 30))
+        obs = batch._observation()
+        assert set(obs["state"][:, team].tolist()) == expected
+        assert (obs["rival"]["state"][:, team] == -obs["state"][:, team]).all()
+        assert (wp.to_torch(batch.camera.swapped) == (obs["state"][:, team] != (-1 if blue is False else 1))).all()
+    assert abs(obs["state"][:, team].mean()) < .25
+
+
 def test_shooting_the_opponent_down_wins():
     # Facing each other down the open lane, 6 m apart: up to the plate, and fire.
     batch = DuelBatch(8, "still", random_spawns=False, robot_hp=60, seconds=20)
@@ -219,5 +230,20 @@ def test_the_camera_sees_what_the_simulators_does():
     # The light bars shine on the same pixels.
     lit, seen = expected.max(axis=-1) > 200, found.max(axis=-1) > 200
     assert lit.sum() > 40 and (lit & seen).sum() > .9 * max(lit.sum(), seen.sum())
+    # Playing red changes the light bars' colours, and nothing else.
+    red = DuelBatch(count, "bot", image_size=size, shadows=True, blue=False)
+    poses = np.array(poses)
+    for robot, there in zip(env.sim.robots, red.sim.robots):  # it starts from the other end, and measures from there
+        poses[:, robot.qpos[:2]] += (env.sim.model.body_pos[robot.body] - red.sim.model.body_pos[there.body])[:2]
+    red.data.qpos.assign(poses.astype(np.float32))
+    batch.fight.team.fill_(-1)
+    for each in (red, batch):
+        with wp.ScopedDevice(each.device):
+            each._refresh()
+        each._draw()
+    swapped = batch.camera.image.numpy().astype(int)
+    assert np.abs(swapped - red.camera.image.numpy()).mean() < .001
+    assert (swapped[lit & seen][:, 2] > swapped[lit & seen][:, 0]).mean() > .95
+    assert (found[lit & seen][:, 0] > found[lit & seen][:, 2]).mean() > .95
     obs, *_ = batch.step(torch.zeros(count, len(ACTIONS)))
     assert obs["image"].shape == (count, 150, 240, 3) and obs["image"].dtype == torch.uint8

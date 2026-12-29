@@ -16,9 +16,25 @@ from tr_simulation_mujoco.camera import _ENCODE_STEPS, _TO_SRGB, BLOOM_LOBES, GL
 _STEPS = wp.constant(float(_ENCODE_STEPS - 1))
 
 
+@wp.func
+def _bar(seen: wp.array2d[wp.vec2i], team: wp.array[int], swapped: wp.array[bool], w: int, pixel: int) -> int:
+    """The colour of the light bar a pixel shows, or -1."""
+    geom = seen[w, pixel][0]
+    if geom < 0 or team[geom] < 0:
+        return -1
+    return wp.where(swapped[w], 1 - team[geom], team[geom])
+
+
 @wp.kernel
-def _bars(seen: wp.array2d[wp.vec2i], team: wp.array[int], radiance: wp.array[wp.vec3], width: int, height: int,
-          source: wp.array3d[wp.vec3]):
+def _light(swapped: wp.array[bool], colours: wp.array2d[wp.vec3], out: wp.array2d[wp.vec3]):
+    """What each light source gives off; the light bars' also falls on what is around them."""
+    w, k = wp.tid()
+    out[w, k] = colours[wp.where(swapped[w], 1, 0), k]
+
+
+@wp.kernel
+def _bars(seen: wp.array2d[wp.vec2i], team: wp.array[int], swapped: wp.array[bool], radiance: wp.array[wp.vec3],
+          width: int, height: int, source: wp.array3d[wp.vec3]):
     """The light bars' mean radiance over each block of GLOW_SCALE x GLOW_SCALE pixels."""
     w, y, x = wp.tid()
     total = wp.vec3()
@@ -26,9 +42,9 @@ def _bars(seen: wp.array2d[wp.vec2i], team: wp.array[int], radiance: wp.array[wp
         for j in range(GLOW_SCALE):
             row, column = y * GLOW_SCALE + i, x * GLOW_SCALE + j
             if row < height and column < width:
-                geom = seen[w, row * width + column][0]
-                if geom >= 0 and team[geom] >= 0:
-                    total += radiance[team[geom]]
+                bar = _bar(seen, team, swapped, w, row * width + column)
+                if bar >= 0:
+                    total += radiance[bar]
     source[w, y, x] = total / float(GLOW_SCALE * GLOW_SCALE)
 
 
@@ -67,7 +83,7 @@ def _between(glow: wp.array3d[wp.vec3], w: int, y: float, x: float) -> wp.vec3:
 
 
 @wp.kernel
-def _expose(drawn: wp.array2d[wp.uint32], seen: wp.array2d[wp.vec2i], team: wp.array[int],
+def _expose(drawn: wp.array2d[wp.uint32], seen: wp.array2d[wp.vec2i], team: wp.array[int], swapped: wp.array[bool],
             radiance: wp.array[wp.vec3], linear: wp.array[float], encode: wp.array[wp.uint8],
             near: wp.array3d[wp.vec3], wide: wp.array3d[wp.vec3], lobes: wp.vec2, image: wp.array4d[wp.uint8]):
     w, y, x = wp.tid()
@@ -80,15 +96,16 @@ def _expose(drawn: wp.array2d[wp.uint32], seen: wp.array2d[wp.vec2i], team: wp.a
         v = (float(y) + 0.5) / float(GLOW_SCALE) - 0.5
         u = (float(x) + 0.5) / float(GLOW_SCALE) - 0.5
         light += lobes[0] * _between(near, w, v, u) + lobes[1] * _between(wide, w, v, u)
-    geom = seen[w, pixel][0]
-    if geom >= 0 and team[geom] >= 0:
-        light = radiance[team[geom]]
+    bar = _bar(seen, team, swapped, w, pixel)
+    if bar >= 0:
+        light = radiance[bar]
     for c in range(3):
         image[w, y, x, c] = encode[int(wp.clamp(light[c], 0.0, 1.0) * _STEPS)]
 
 
 class BatchCamera:
-    """`image` (matches x height x width x RGB, uint8) after each capture()."""
+    """`image` (matches x height x width x RGB, uint8) after each capture().
+    `swapped`: the matches where the two robots have each other's colour."""
 
     def __init__(self, sim, cfg, model, data, shadows=False):
         """sim: the simulator's Simulation; model and data: its MuJoCo Warp ones.
@@ -103,7 +120,16 @@ class BatchCamera:
         team = np.full(sim.model.ngeom, -1)
         for geom, name in sim.lightbar_geoms.items():
             team[geom] = exposure.teams.index(name)
-        self._team = wp.array(team, dtype=int)
+        self._team, self.swapped = wp.array(team, dtype=int), wp.zeros(worlds, dtype=bool)
+        # The robots are alike, so each light of one has its match on the other.
+        lights = sim.model.body_rootid[sim.model.light_bodyid]
+        mine, theirs = (np.flatnonzero(lights == sim.model.body_rootid[robot.body]) for robot in sim.robots)
+        self._lights = []
+        for name in ("light_diffuse", "light_specular"):
+            colours = np.repeat(getattr(sim.model, name)[None], 2, axis=0)
+            colours[1, mine], colours[1, theirs] = colours[0, theirs], colours[0, mine]
+            setattr(model, name, wp.zeros((worlds, sim.model.nlight), dtype=wp.vec3))
+            self._lights.append((wp.array(colours, dtype=wp.vec3), getattr(model, name)))
         self._radiance = wp.array(np.array(exposure.radiance), dtype=wp.vec3)
         self._linear = wp.array(exposure.linear_lut.ravel(), dtype=float)
         self._encode = wp.array(_TO_SRGB, dtype=wp.uint8)
@@ -122,14 +148,17 @@ class BatchCamera:
         """Draw every match from its data's current poses (mjw.kinematics).
         Not for a captured graph: OptiX cannot be recorded in one."""
         context, small = self.context, self._source.shape
+        for colours, out in self._lights:
+            wp.launch(_light, out.shape, [self.swapped, colours, out])
         mjw.camlight(self.model, self.data)
         mjw.refit_bvh(self.model, self.data, context)
         mjw.render(self.model, self.data, context)
         if self._lobes[0] + self._lobes[1] > 0:
-            wp.launch(_bars, small, [context.seg_data, self._team, self._radiance, self.width, self.height, self._source])
+            wp.launch(_bars, small, [context.seg_data, self._team, self.swapped, self._radiance, self.width, self.height,
+                                     self._source])
             for weights, glow in zip(self._weights, self._glows):
                 wp.launch(_blur, small, [self._source, weights, False, self._across])
                 wp.launch(_blur, small, [self._across, weights, True, glow])
         wp.launch(_expose, self.image.shape[:3],
-                  [context.rgb_data, context.seg_data, self._team, self._radiance, self._linear, self._encode,
-                   *self._glows, self._lobes, self.image])
+                  [context.rgb_data, context.seg_data, self._team, self.swapped, self._radiance, self._linear,
+                   self._encode, *self._glows, self._lobes, self.image])

@@ -71,7 +71,7 @@ class Robots:
 
 @wp.struct
 class Rules:
-    team: float  # the player's: 1 blue, -1 red
+    team: float  # the player's: 1 blue, -1 red, 0 either
     hp: int
     seconds: wp.float64
     damage: int
@@ -134,6 +134,7 @@ class Fight:
     ready: wp.array2d[wp.float64]
     spread: wp.array[float]  # of the bot's next shot
     opponent: wp.array[int]
+    team: wp.array[float]  # the player's: 1 blue, -1 red
     motion: wp.array[wp.vec4]  # the mover's velocity in the world, its spin, and until when
     ball: wp.array2d[wp.vec3]
     ball_velocity: wp.array2d[wp.vec3]
@@ -648,6 +649,9 @@ def _restart(done: wp.array[bool], start: wp.array[float], spawns: wp.array2d[wp
     drawn = wp.randf(rng)
     F.opponent[w] = wp.where(drawn < odds[0], STILL, wp.where(drawn < odds[1], MOVER, wp.where(
         drawn < odds[2], BOT, RIVAL)))
+    F.team[w] = G.team
+    if G.team == 0.0:
+        F.team[w] = wp.where(wp.randf(rng) < 0.5, 1.0, -1.0)
     F.tick[w] = 0
     F.winner[w] = PLAYING
     F.rng[w] = rng
@@ -697,7 +701,7 @@ def _observe(P: Pose, R: Robots, S: Solids, G: Rules, F: Fight, state: wp.array3
     state[w, i, 13] = _wrap(F.aim[w, i][0] - heading)
     state[w, i, 14] = F.aim[w, i][1] - elevation
     state[w, i, 15] = float(F.hp[w, i]) / float(G.hp)
-    state[w, i, 16] = wp.where(i == 0, G.team, -G.team)
+    state[w, i, 16] = wp.where(i == 0, F.team[w], -F.team[w])
     state[w, i, 17] = 1.0 - float(wp.float64(F.tick[w]) / _HZ / G.seconds)
     for k in range(6):
         state[w, i, 18 + k] = F.last[w, i, k]
@@ -733,6 +737,13 @@ def _observe(P: Pose, R: Robots, S: Solids, G: Rules, F: Fight, state: wp.array3
     privileged[w, i, 19] = wp.cos(chassis)
 
 
+@wp.kernel
+def _recolour(F: Fight, painted: float, swapped: wp.array[bool]):
+    """Which matches the camera shows in the colours the model was not built with."""
+    w = wp.tid()
+    swapped[w] = F.team[w] != painted
+
+
 # `opponent` is the index in OPPONENTS of the one just played.
 INFO = ("damage_dealt", "damage_taken", "hp", "enemy_hp", "shots", "seconds", "won", "broken", "overflow", "opponent")
 
@@ -746,13 +757,14 @@ class DuelBatch:
     def __init__(self, worlds, opponent="bot", image_size=None, blue=True, seconds=60, random_spawns=True,
                  privileged=False, rival=False, shadows=False, seed=0, device="cuda:0", **config):
         """As DuelEnv, but the camera is off unless image_size is given, and
-        draws no shadows unless asked. opponent: also a mix, as the odds of
+        draws no shadows unless asked. blue: also None, for either colour,
+        drawn for each match. opponent: also a mix, as the odds of
         each: {"still": 1, "mover": 1, "bot": 2}. rival: let step() play the
         opponents called "rival" too; obs["rival"] is then their observation."""
         width, height = image_size or (480, 300)
         self.cfg = match_config(width, height, **{
             "player_controller": "ros", "game_roster": "in26/in26", "game_ball_physics": False,
-            "blue": blue, "match_seconds": seconds, "control_freq": CONTROL_HZ,
+            "blue": blue is not False, "match_seconds": seconds, "control_freq": CONTROL_HZ,
             "enable_cv_cam": image_size is not None, **config})
         if self.cfg.countdown_seconds or self.cfg.game_roster != "in26/in26":
             raise ValueError("the GPU version plays IN26 1v1s without a countdown")
@@ -765,7 +777,7 @@ class DuelBatch:
         with wp.ScopedDevice(device):
             self.model = mjw.put_model(model)
             self.data = mjw.put_data(model, self.sim.data, nworld=worlds, nconmax=CONTACTS, njmax=ROWS)
-            self._robots, self._rules = self._describe_robots(), self._describe_rules()
+            self._robots, self._rules = self._describe_robots(), self._describe_rules(blue)
             self._solids = self._describe_solids()
             self._pose = Pose()
             for name in ("qpos", "qvel", "xpos", "geom_xpos", "geom_xquat", "site_xpos", "site_xquat", "cvel",
@@ -865,6 +877,7 @@ class DuelBatch:
     def _draw(self):
         if self.camera:
             with wp.ScopedDevice(self.device):
+                wp.launch(_recolour, self.worlds, [self.fight, 1. if self.cfg.blue else -1., self.camera.swapped])
                 self.camera.capture()
                 wp.synchronize_device(self.device)
 
@@ -920,9 +933,9 @@ class DuelBatch:
         out.pitch_low, out.pitch_high = map(float, self.match.pitch_limits)
         return out
 
-    def _describe_rules(self):
+    def _describe_rules(self, blue):
         out, launcher, cfg = Rules(), self.match.launchers[0], self.cfg
-        out.team = 1. if cfg.blue else -1.
+        out.team = {True: 1., False: -1., None: 0.}[blue]
         out.hp, out.seconds, out.damage = cfg.robot_hp, float(cfg.match_seconds), cfg.game_damage
         out.ammo, out.heat, out.heat_limit = launcher.ammo, launcher.heat, launcher.heat_limit
         out.cooling, out.interval = launcher.cooling, launcher.interval
@@ -963,7 +976,7 @@ class DuelBatch:
                 ("aim", (n, 2), wp.vec2), ("last", (n, 2, len(ACTIONS)), float), ("command", (n, 2, 5), float),
                 ("integral", (n, 2, 4), float), ("hp", (n, 2), int), ("before", (n, 2), int), ("hits", (n, 2), int),
                 ("ammo", (n, 2), int), ("heat", (n, 2), float), ("ready", (n, 2), wp.float64), ("spread", n, float),
-                ("opponent", n, int), ("motion", n, wp.vec4),
+                ("opponent", n, int), ("team", n, float), ("motion", n, wp.vec4),
                 ("ball", (n, BALLS), wp.vec3), ("ball_velocity", (n, BALLS), wp.vec3),
                 ("ball_owner", (n, BALLS), int), ("ball_fired", (n, BALLS), int)):
             setattr(out, name, wp.zeros(shape, dtype=kind))
