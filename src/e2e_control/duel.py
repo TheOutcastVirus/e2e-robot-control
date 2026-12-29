@@ -225,19 +225,9 @@ class DuelEnv(gym.Env):
         actions = [action]
         if self.rival:
             actions.append(self.rival({"state": self._state(1), "privileged": self._privileged(1)}))
-        actions = np.clip(np.array(actions, dtype=float), -1, 1)
         match, hp = self.match, list(self.match.hp)
         for _ in range(CONTROL_HZ // ACTION_HZ):
-            if self.driver:
-                actions[0, :3] = match.drive(0) / SCALE[:3]
-            commands = []
-            for i, (*motion, fire) in enumerate(actions):
-                velocity = motion * SCALE
-                self._aim[i] += velocity[3:] / CONTROL_HZ
-                self._aim[i, 1] = np.clip(self._aim[i, 1], *match.pitch_limits)
-                commands.append(np.array([*velocity[:3], *match.aim(i, *self._aim[i])]))
-            self._tick(commands, actions[:, -1] > 0)
-        self._last[:len(actions)] = actions
+            self.tick(*actions)
         dealt, taken = hp[1] - match.hp[1], hp[0] - match.hp[0]
         reward = (dealt - taken) / self.cfg.robot_hp
         over = match.phase == 5
@@ -245,8 +235,21 @@ class DuelEnv(gym.Env):
             reward += WIN_BONUS if match.winner == match.teams[0] else -WIN_BONUS
         return self._observe(), float(reward), over, False, self._info(dealt, taken)
 
+    def tick(self, *actions):
+        """One control step of an action, and the rival's: a fifth of what step() does with them."""
+        match, actions = self.match, np.clip(np.array(actions, dtype=float), -1, 1)
+        if self.driver:
+            actions[0, :3] = match.drive(0) / SCALE[:3]
+        commands = []
+        for i, (*motion, fire) in enumerate(actions):
+            velocity = motion * SCALE
+            self._aim[i] += velocity[3:] / CONTROL_HZ
+            self._aim[i, 1] = np.clip(self._aim[i, 1], *match.pitch_limits)
+            commands.append(np.array([*velocity[:3], *match.aim(i, *self._aim[i])]))
+        self._tick(commands, actions[:, -1] > 0)
+        self._last[:len(actions)] = actions
+
     def _tick(self, commands, fires):
-        """One control step."""
         match = self.match
         for i, fire in enumerate(fires):
             if match.phase == 4 and fire:
