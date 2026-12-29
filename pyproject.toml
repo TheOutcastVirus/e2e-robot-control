@@ -23,6 +23,8 @@ dependencies = [
 
 [dependency-groups]
 dev = ["pytest"]
+# To read the network of the team's detector (classical.py).
+classical = ["onnx"]
 
 [tool.hatch.build]
 # The simulator is packaged for ROS, not pip. The editable install puts it on
